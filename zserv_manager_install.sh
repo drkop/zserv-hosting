@@ -67,8 +67,9 @@ script_root() {
     ( cd "$dir" && pwd )
 }
 
-# One file of the release marked latest. curl -fL follows the redirect to the
-# real tag, so this script does not need to know the version.
+# One file of the release marked latest. curl -fsSL follows the redirect to the
+# real tag, so this script does not need to know the version. -s keeps curl's
+# progress meter off; the caller prints the one line for this file.
 fetch() {
     # bash 5.3.9 with set -u treats `local name="$1"` as an unbound `name` when
     # the script itself is read from a pipe (`curl | bash`). Declare, then assign.
@@ -76,8 +77,9 @@ fetch() {
     name="$1"
     dest="$2"
     url="${LATEST_BASE}/${name}"
-    info "⬇️  ${url}"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$dest" "$url" \
+    info "⬇️  ${name}"
+    # -s: no progress meter. The line above is the only trace of this download.
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$dest" "$url" \
         || die "Could not download ${name} from ${url}"
     [[ -s "$dest" ]] || die "Downloaded ${name} is empty"
 }

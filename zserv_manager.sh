@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.6"
+MANAGER_VERSION="1.0.7"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -49,7 +49,7 @@ GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
 # releases/download/latest/<file> is a 404: "latest" is a flag, not a tag.
 LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
 # FreeDoom is the free stand-in for commercial id Software IWADs.
-FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.13.0}"
+FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.12.1}"
 FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
 # Blasphemer is the free Heretic IWAD. zserv only accepts it under its own name.
 BLASPHEMER_VERSION="${BLASPHEMER_VERSION:-0.1.8}"
@@ -542,8 +542,8 @@ update_zserv() {
     trap "rm -rf -- $(printf '%q' "$tmpdir")" RETURN
 
     archive="${tmpdir}/zserv.tgz"
-    info "⬇️  ${url}"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$archive" "$url" \
+    info "⬇️  zserv"
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$archive" "$url" \
         || die "Download failed: ${url}"
     mkdir -p "${tmpdir}/unpacked"
     tar -xzf "$archive" -C "${tmpdir}/unpacked" --strip-components=1 \
@@ -724,15 +724,22 @@ print_wad_summary() {
     return 1
 }
 
-# Commercial name zserv looks up, and the free file that can stand in for it.
-# zserv opens the name in -iwad. A free file under its own name is invisible
-# to that lookup, so the commercial name becomes a symlink to the free file.
-# The user later replaces that symlink with the real wad.
+# Commercial Doom name zserv looks up, and the FreeDoom file that stands in.
+# zserv opens the name in -iwad, so that name becomes a symlink to FreeDoom.
+# The user later replaces the symlink with the real wad.
+# Heretic is not here. zserv does not accept blasphem.wad under the heretic.wad
+# name, so no symlink is made. The summary tells the operator what to change.
 free_standin() {
     case "${1,,}" in
         doom.wad|doom1.wad) printf '%s\n' "freedoom1.wad" ;;
         doom2.wad) printf '%s\n' "freedoom2.wad" ;;
-        heretic.wad|heretic1.wad) printf '%s\n' "blasphem.wad" ;;
+        *) return 1 ;;
+    esac
+}
+
+is_heretic_name() {
+    case "${1,,}" in
+        heretic.wad|heretic1.wad) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -758,17 +765,55 @@ link_commercial_name() {
     info "  ${asked} -> ${standin} (replace this link with the real wad when you have it)"
 }
 
+# Version last written for a managed wad. Empty when the file was placed by
+# hand or by an older manager that did not record one.
+recorded_wad_version() {
+    local stamp="${WADDIR}/.$1.version"
+    [[ -f "$stamp" ]] || return 1
+    tr -d '[:space:]' <"$stamp"
+}
+
+note_wad_version() {
+    printf '%s\n' "$2" >"${WADDIR}/.$1.version"
+}
+
+# Put the new bytes in place of a wad a running zserv may have mapped.
+# The open file keeps the old inode. The name then points at the new one, so
+# the next start of that server loads it. A plain mv is what ETXTBSY rejects.
+replace_live_wad() {
+    local dest="$1" partial="$2" old="${1}.replaced"
+    if [[ -e "$dest" && ! -L "$dest" ]]; then
+        # A second name keeps the inode a running server already has open.
+        # Unlinking the original name then cannot fail with the file busy, and
+        # the new bytes never overwrite that inode.
+        rm -f -- "$old"
+        ln -- "$dest" "$old" || return 1
+        rm -f -- "$dest" || return 1
+    elif [[ -L "$dest" || -e "$dest" ]]; then
+        rm -f -- "$dest" || return 1
+    fi
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        rm -f -- "$partial"
+        return 1
+    fi
+    mv -f -- "$partial" "$dest"
+}
+
 # One FreeDoom zip for every missing member. A member that appeared while the
 # zip was downloading is left untouched. Failure is reported, not fatal: the
 # caller keeps going with the next wad.
 fetch_freedoom_members() {
     local -a wanted=("$@")
     local -a still=()
-    local tmp zip member
+    local tmp zip member have=""
     local rc=0
     for member in "${wanted[@]}"; do
-        if wad_present "$member"; then
+        have="$(recorded_wad_version "$member" || true)"
+        # A file with no stamp was put here by hand. Leave it.
+        if wad_present "$member" && [[ -z "$have" ]]; then
             info "  ${member} already in ${WADDIR}"
+        elif wad_present "$member" && [[ "$have" == "$FREEDOOM_VERSION" ]]; then
+            info "  ${member} already at FreeDoom ${FREEDOOM_VERSION}"
         else
             still+=("$member")
         fi
@@ -790,7 +835,8 @@ fetch_freedoom_members() {
         return 1
     fi
     for member in "${still[@]}"; do
-        if wad_present "$member"; then
+        have="$(recorded_wad_version "$member" || true)"
+        if wad_present "$member" && [[ -z "$have" || "$have" == "$FREEDOOM_VERSION" ]]; then
             info "  ${member} already in ${WADDIR}"
             continue
         fi
@@ -808,16 +854,31 @@ fetch_freedoom_members() {
             rc=1
             continue
         fi
-        mv -f -- "${WADDIR}/${member}.partial" "${WADDIR}/${member}"
-        info "  installed ${member}"
+        if ! replace_live_wad "${WADDIR}/${member}" "${WADDIR}/${member}.partial"; then
+            info "❌ ${member} is in use and could not be replaced"
+            manual_add "$member" "could not replace the running file with FreeDoom ${FREEDOOM_VERSION}"
+            rc=1
+            continue
+        fi
+        note_wad_version "$member" "$FREEDOOM_VERSION"
+        if [[ -n "$have" ]]; then
+            info "  ${member} replaced ${have} → ${FREEDOOM_VERSION}"
+        else
+            info "  installed ${member} (FreeDoom ${FREEDOOM_VERSION})"
+        fi
     done
     return "$rc"
 }
 
 fetch_blasphemer() {
-    local tmp zip
-    if wad_present "blasphem.wad"; then
+    local tmp zip have=""
+    have="$(recorded_wad_version "blasphem.wad" || true)"
+    if wad_present "blasphem.wad" && [[ -z "$have" ]]; then
         info "  blasphem.wad already in ${WADDIR}"
+        return 0
+    fi
+    if wad_present "blasphem.wad" && [[ "$have" == "$BLASPHEMER_VERSION" ]]; then
+        info "  blasphem.wad already at Blasphemer ${BLASPHEMER_VERSION}"
         return 0
     fi
     need_cmd curl || return 1
@@ -839,8 +900,16 @@ fetch_blasphemer() {
         info "❌ Blasphemer archive has no blasphem.wad"
         return 1
     fi
-    mv -f -- "${WADDIR}/blasphem.wad.partial" "${WADDIR}/blasphem.wad"
-    info "  installed blasphem.wad"
+    if ! replace_live_wad "${WADDIR}/blasphem.wad" "${WADDIR}/blasphem.wad.partial"; then
+        info "❌ blasphem.wad is in use and could not be replaced"
+        return 1
+    fi
+    note_wad_version "blasphem.wad" "$BLASPHEMER_VERSION"
+    if [[ -n "$have" ]]; then
+        info "  blasphem.wad replaced ${have} → ${BLASPHEMER_VERSION}"
+    else
+        info "  installed blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
+    fi
 }
 
 # getwad prints a search page and a transfer progress line for every mirror.
@@ -893,7 +962,7 @@ fetch_one_wad() {
 
 ensure_wads_for() {
     local name="$1"
-    local wad why="" standin=""
+    local wad why="" standin="" have=""
     local -a needed=() freedoom=() link_from=() link_to=()
     validate_server_name "$name" || die "Refusing unsafe server name: ${name}"
     [[ -d "${CFGDIR}/${name}" ]] || die "Config not found: ${CFGDIR}/${name}"
@@ -915,11 +984,22 @@ ensure_wads_for() {
         fi
         why=""
         standin=""
-        if standin="$(free_standin "$wad")"; then
+        if is_heretic_name "$wad"; then
+            # No symlink. zserv will not load blasphem.wad through this name,
+            # so the operator changes -iwad or supplies the real Heretic IWAD.
+            manual_add "$wad" "set -iwad blasphem.wad, or replace ${wad} with the real Heretic IWAD"
+            have="$(recorded_wad_version blasphem.wad || true)"
+            if ! wad_present "blasphem.wad" || { [[ -n "$have" && "$have" != "$BLASPHEMER_VERSION" ]]; }; then
+                needed+=("blasphem.wad")
+            else
+                info "  blasphem.wad already in ${WADDIR}"
+            fi
+            continue
+        elif standin="$(free_standin "$wad")"; then
             link_from+=("$wad")
             link_to+=("$standin")
             wad="$standin"
-            if wad_present "$wad"; then
+            if wad_present "$wad" && { [[ -z "$(recorded_wad_version "$wad" || true)" ]] || [[ "$(recorded_wad_version "$wad" || true)" == "$FREEDOOM_VERSION" ]]; }; then
                 info "  ${wad} already in ${WADDIR}"
                 continue
             fi
@@ -1022,11 +1102,11 @@ update_getwad() {
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
     info "⬇️  getwad ${latest} (${tag})"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.ini"
-    curl -fL --retry 3 --retry-delay 2 --max-time 60 -o "${tmp}/getwad.ini" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "${tmp}/getwad.ini" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad.ini" ]] || die "Downloaded getwad.ini is empty"
     install -m 755 "${tmp}/getwad" "$GETWAD_BIN"
@@ -1088,8 +1168,8 @@ update_self() {
     fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
     remote="${LATEST_BASE}/${MANAGER_NAME}"
-    info "⬇️  ${remote} (${tag})"
-    curl -fL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
+    info "⬇️  ${MANAGER_NAME} (${tag})"
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
         || { rm -f -- "$tmp"; die "Could not download ${remote}"; }
     got="$(manager_version_of "$tmp" || true)"
     [[ "$got" == "${tag#v}" ]] \
