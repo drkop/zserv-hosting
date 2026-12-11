@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.4"
+MANAGER_VERSION="1.0.5"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -308,7 +308,9 @@ echo "[\$(date '+%F %T')] Ensuring wads for \$name"
 
 while true; do
     echo "[\$(date '+%F %T')] Starting \$name" >>"\$crashlog"
-    "\$zserv" -waddir "\$waddir" @"\$rspfile" </dev/null >>"\${cfgdir}/log/stdout.log" 2>&1 &
+    # The console stays in this tmux/screen window. crash.log only records
+    # the start and the exit, so a crash is still there after the pane scrolls.
+    "\$zserv" -waddir "\$waddir" @"\$rspfile" </dev/null &
     child=\$!
     wait "\$child"
     code=\$?

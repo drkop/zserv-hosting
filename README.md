@@ -115,8 +115,7 @@ zserv_manager.sh <command>
 │       ├── launcher.sh         rewritten on each start
 │       ├── nostart             present on a fresh install
 │       └── log/
-│           ├── crash.log
-│           └── stdout.log
+│           └── crash.log       start, exit, and restart only
 ├── wads/                       bfg_training.wad, sounds_.wad, and your IWAD
 ├── logs/                       watchdog.log, update.log, rotate.log
 └── run/                        manager.lock
@@ -217,7 +216,7 @@ Check it with `crontab -l`. `@reboot` runs only when the cron daemon starts at b
 
 When the version changes, running servers are stopped, the old binary is kept as `bin/zserv.<old>`, and changed `zdaemon.wad`, `bots.cfg`, and `zserv.cfg` are replaced. The previous file is kept beside them as `<name>.<new>.saved`. Servers that are not disabled are started again.
 
-Each launcher is `cfg/<name>/launcher.sh`. It is rewritten when that server starts and is not deleted out from under `tmux` or `screen`. The launcher runs `zserv` in the server directory, restarts it after `RESTART_DELAY` seconds (default 10), and exits after `MAXCRASH` failures (default 10). A stop signal to the session is forwarded to the `zserv` child.
+Each launcher is `cfg/<name>/launcher.sh`. It is rewritten when that server starts and is not deleted out from under `tmux` or `screen`. The launcher runs `zserv` in the server directory and leaves its console in that same window, so `tmux attach` shows the server itself after the wad lines. `crash.log` records the start, the exit code, and the restart. The launcher restarts `zserv` after `RESTART_DELAY` seconds (default 10) and exits after `MAXCRASH` failures (default 10). A stop signal to the session is forwarded to the `zserv` child. An old `stdout.log` from an earlier version is still rotated if it is there; new launches do not write one.
 
 `rotate` copies a non-empty log, truncates the original so the running server can keep the same file descriptor, gzips the copy, and deletes archives older than 30 days.
 
