@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.7"
+MANAGER_VERSION="1.0.8"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -725,10 +725,11 @@ print_wad_summary() {
 }
 
 # Commercial Doom name zserv looks up, and the FreeDoom file that stands in.
-# zserv opens the name in -iwad, so that name becomes a symlink to FreeDoom.
-# The user later replaces the symlink with the real wad.
+# zserv opens the name in -iwad and wants a regular file, so that name is a
+# second hard link to the FreeDoom inode, not a symlink. Replacing the name
+# with the real wad drops one link and leaves freedoom itself in place.
 # Heretic is not here. zserv does not accept blasphem.wad under the heretic.wad
-# name, so no symlink is made. The summary tells the operator what to change.
+# name, so no link is made. The summary tells the operator what to change.
 free_standin() {
     case "${1,,}" in
         doom.wad|doom1.wad) printf '%s\n' "freedoom1.wad" ;;
@@ -744,25 +745,35 @@ is_heretic_name() {
     esac
 }
 
-# Link the commercial name at the free file. A real file already there is the
-# user's wad and is left alone. A symlink is replaced only when it does not
-# already point at the free file, so a later getwads does not undo the user.
+# True when both names are regular files on the same inode. A hard link is the
+# stand-in; a different inode is the user's own wad.
+same_inode() {
+    local a="$1" b="$2"
+    [[ -f "$a" && ! -L "$a" && -f "$b" && ! -L "$b" ]] || return 1
+    [[ "$(stat -c %d:%i "$a")" == "$(stat -c %d:%i "$b")" ]]
+}
+
+# A second directory entry for the free file, under the commercial name.
+# Same inode, so it is a regular file of the same bytes. A file already there
+# that is not that inode is the user's wad and is left alone. An older symlink
+# from a previous release is replaced.
 link_commercial_name() {
-    local asked="$1" standin="$2" path target
+    local asked="$1" standin="$2" path src
     path="${WADDIR}/${asked}"
+    src="${WADDIR}/${standin}"
+    [[ -f "$src" && ! -L "$src" ]] || return 1
     if [[ -L "$path" ]]; then
-        target="$(readlink "$path" || true)"
-        if [[ "$target" == "$standin" || "$target" == "${WADDIR}/${standin}" ]]; then
-            info "  ${asked} -> ${standin}"
+        rm -f -- "$path" || return 1
+    elif [[ -e "$path" ]]; then
+        if same_inode "$path" "$src"; then
+            info "  ${asked} is ${standin}"
             return 0
         fi
-        rm -f -- "$path"
-    elif [[ -e "$path" ]]; then
         info "  ${asked} is a real file, left in place"
         return 0
     fi
-    ln -s -- "$standin" "$path" || return 1
-    info "  ${asked} -> ${standin} (replace this link with the real wad when you have it)"
+    ln -- "$src" "$path" || return 1
+    info "  ${asked} is ${standin} (replace ${asked} with the real wad when you have it)"
 }
 
 # Version last written for a managed wad. Empty when the file was placed by
@@ -781,14 +792,24 @@ note_wad_version() {
 # The open file keeps the old inode. The name then points at the new one, so
 # the next start of that server loads it. A plain mv is what ETXTBSY rejects.
 replace_live_wad() {
-    local dest="$1" partial="$2" old="${1}.replaced"
+    local dest="$1" partial="$2" dir name old=""
     if [[ -e "$dest" && ! -L "$dest" ]]; then
-        # A second name keeps the inode a running server already has open.
-        # Unlinking the original name then cannot fail with the file busy, and
-        # the new bytes never overwrite that inode.
-        rm -f -- "$old"
-        ln -- "$dest" "$old" || return 1
-        rm -f -- "$dest" || return 1
+        # A spare name keeps the inode a running server already has open.
+        # Every published name of that inode (doom.wad hard-linked to freedoom)
+        # is dropped too, or it would keep serving the old bytes after this swap.
+        # The spare name is new each time. Reusing freedoom1.wad.replaced would
+        # unlink a file the previous server may still have mapped, which is the
+        # ETXTBSY case this function exists to avoid. It is removed only after
+        # the new file owns dest, so a failed mv still leaves the old bytes.
+        dir="$(dirname "$dest")"
+        old="$(mktemp "${dir}/.$(basename "$dest").replaced.XXXXXX")" || return 1
+        ln -f -- "$dest" "$old" || { rm -f -- "$old"; return 1; }
+        for name in "$dir"/*; do
+            [[ -f "$name" && ! -L "$name" ]] || continue
+            [[ "$name" == "$old" ]] && continue
+            [[ "$(stat -c %d:%i "$name")" == "$(stat -c %d:%i "$old")" ]] || continue
+            rm -f -- "$name" || return 1
+        done
     elif [[ -L "$dest" || -e "$dest" ]]; then
         rm -f -- "$dest" || return 1
     fi
@@ -796,7 +817,11 @@ replace_live_wad() {
         rm -f -- "$partial"
         return 1
     fi
-    mv -f -- "$partial" "$dest"
+    mv -f -- "$partial" "$dest" || return 1
+    # Best effort. A server that still has this inode mapped keeps it either way.
+    if [[ -n "$old" ]]; then
+        rm -f -- "$old" || true
+    fi
 }
 
 # One FreeDoom zip for every missing member. A member that appeared while the
@@ -976,14 +1001,21 @@ ensure_wads_for() {
     info "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
-        # A real commercial file is the one zserv should load. A symlink is the
-        # stand-in from an earlier run and is checked again below.
-        if [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]]; then
+        why=""
+        standin=""
+        # A hard link shares the FreeDoom inode, so it is not "already the
+        # user's wad". Only a different inode (or a name with no free stand-in)
+        # is left untouched. A leftover symlink is replaced below.
+        if standin="$(free_standin "$wad")"; then
+            if [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]] \
+                && ! same_inode "${WADDIR}/${wad}" "${WADDIR}/${standin}"; then
+                info "  ${wad} already in ${WADDIR}"
+                continue
+            fi
+        elif [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]]; then
             info "  ${wad} already in ${WADDIR}"
             continue
         fi
-        why=""
-        standin=""
         if is_heretic_name "$wad"; then
             # No symlink. zserv will not load blasphem.wad through this name,
             # so the operator changes -iwad or supplies the real Heretic IWAD.

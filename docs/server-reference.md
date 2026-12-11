@@ -71,21 +71,21 @@ Free replacements, all BSD-licensed and published by the FreeDoom project:
 
 | Commercial file | Free stand-in | Notes |
 | --- | --- | --- |
-| `doom.wad`, `doom1.wad` | `freedoom1.wad` | Fetched when the commercial name is not a real file. `doom.wad` is then a symlink to `freedoom1.wad` |
-| `doom2.wad` | `freedoom2.wad` | Same, with the symlink named `doom2.wad` |
+| `doom.wad`, `doom1.wad` | `freedoom1.wad` | Fetched when the commercial name is missing or is already this inode. `doom.wad` is then a hard link to `freedoom1.wad` |
+| `doom2.wad` | `freedoom2.wad` | Same, with the hard link named `doom2.wad` |
 | `freedm.wad` | `freedm.wad` | FreeDoom deathmatch IWAD; no commercial original |
 | `tnt.wad`, `plutonia.wad` | none | Final Doom. The summary asks for the file; the other wads are still fetched |
 | `heretic.wad`, `heretic1.wad` | `blasphem.wad` | Downloaded, but not linked. zserv rejects it under the heretic name, so the summary tells you to set `-iwad blasphem.wad` or to supply the real IWAD |
 | `hexen.wad`, `hexdd.wad` | none | No finished free Hexen IWAD |
 | `strife.wad`, `voices.wad` | none | No finished free Strife IWAD |
 
-A commercial file that is already a regular file in `wads/` is never replaced or deleted. A symlink under that name is the stand-in and is what you replace with the real wad.
+A commercial file that is already a regular file in `wads/`, and is not the FreeDoom inode, is never replaced or deleted. The stand-in is a hard link: a second name for that inode, which `stat` reports as a regular file. A leftover symlink under the commercial name is removed and replaced with that hard link. Replace the commercial name with the real wad; `freedoom1.wad` or `freedoom2.wad` stays.
 
 Blasphemer 0.1.8, BSD-3-Clause: <https://github.com/Blasphemer/blasphemer/releases/download/v0.1.8/blasphem-0.1.8.zip>
 
-`auto_altwads 1` lets a client that only has FreeDoom join a server loaded with the commercial IWAD. It does not put the commercial file on the server. Until that file is supplied, `-iwad doom.wad` still starts because `doom.wad` is a symlink to `freedoom1.wad`. The same holds for `doom2.wad`. It does not hold for Heretic: there is no symlink, and `-iwad` has to name `blasphem.wad` or the real `heretic.wad`.
+`auto_altwads 1` lets a client that only has FreeDoom join a server loaded with the commercial IWAD. It does not put the commercial file on the server. Until that file is supplied, `-iwad doom.wad` still starts because `doom.wad` is a hard link to `freedoom1.wad`, a regular file of the same bytes. The same holds for `doom2.wad`. It does not hold for Heretic: there is no link, and `-iwad` has to name `blasphem.wad` or the real `heretic.wad`.
 
-The FreeDoom and Blasphemer files the manager installs are stamped with the version that wrote them. Change `FREEDOOM_VERSION` or `BLASPHEMER_VERSION` and the next `getwads` downloads that release and replaces the file. A server that still has the old file open keeps the old inode; the name points at the new one, and the next start loads it. A wad placed by hand has no stamp and is not replaced.
+The FreeDoom and Blasphemer files the manager installs are stamped with the version that wrote them. Change `FREEDOOM_VERSION` or `BLASPHEMER_VERSION` and the next `getwads` downloads that release and replaces the file. A server that still has the old file open keeps the old inode. Every directory name of that inode is unlinked, the new file takes the FreeDoom name, and each commercial name this run asked for is hard-linked again. The next start loads the new bytes. A wad placed by hand has no stamp and is not replaced.
 
 Current FreeDoom release used by `getwads`: <https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip>
 

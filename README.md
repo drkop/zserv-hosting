@@ -162,7 +162,7 @@ Do not point two servers at the same `-port`.
 
 ## Wads
 
-`start-all` opens the session first. Inside it, before `zserv` is executed, the launcher runs `getwads <name>` and leaves that output on the session itself, not in `crash.log`. Attach to the session and that is what you see. A file that is already in `wads/` (a non-empty file, or a symlink that resolves) is not downloaded again. An empty file is not treated as present.
+`start-all` opens the session first. Inside it, before `zserv` is executed, the launcher runs `getwads <name>` and leaves that output on the session itself, not in `crash.log`. Attach to the session and that is what you see. A file that is already in `wads/` (a non-empty file, or a symlink that resolves) is not downloaded again. An empty file is not treated as present. A hard link that is the FreeDoom stand-in is not a second file: it is the same inode under the commercial name.
 
 One missing file does not stop the others. FreeDoom members share one zip, then each remaining name is fetched on its own. GetWAD's own search pages and transfer progress are discarded. The session shows only the manager's steps: already present, downloading, installed, or not found. At the end one summary lists every name that still has to be copied into `wads/` by hand, with the reason. `zserv` is started afterwards either way. `getwads --all` does the same check for every server directory without starting them, and prints one summary per server. A directory may still be named `all`; the flag is what means every server.
 
@@ -170,10 +170,10 @@ Names come from `-iwad`, `-file` and `optional_wads`. A file already present is 
 
 | Asked for | What is fetched |
 | --- | --- |
-| `doom.wad`, `doom1.wad` already a real file | nothing; that file is used |
-| `doom.wad`, `doom1.wad` missing | `freedoom1.wad`, then `doom.wad` becomes a symlink to it |
-| `doom2.wad` already a real file | nothing; that file is used |
-| `doom2.wad` missing | `freedoom2.wad`, then `doom2.wad` becomes a symlink to it |
+| `doom.wad`, `doom1.wad` already a different file | nothing; that file is used |
+| `doom.wad`, `doom1.wad` missing, or already a hard link to FreeDoom | `freedoom1.wad`, then `doom.wad` becomes another hard link to it |
+| `doom2.wad` already a different file | nothing; that file is used |
+| `doom2.wad` missing, or already a hard link to FreeDoom | `freedoom2.wad`, then `doom2.wad` becomes another hard link to it |
 | `freedoom1.wad`, `freedoom2.wad`, `freedm.wad` | that file, from the same FreeDoom zip |
 | `tnt.wad`, `plutonia.wad` already in `wads/` | nothing; that file is used |
 | `tnt.wad`, `plutonia.wad` missing | listed in the summary. Final Doom has no free IWAD; the other wads are still fetched |
@@ -183,7 +183,7 @@ Names come from `-iwad`, `-file` and `optional_wads`. A file already present is 
 | `hexen.wad`, `strife.wad` and their expansions, if missing | listed in the summary. No finished free IWAD exists |
 | anything else | GetWAD searches the public wad indexes |
 
-`doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. When Doom or Doom II is missing, the FreeDoom file is fetched under its own name and the commercial name is a symlink to it, so `-iwad doom.wad` resolves. Replace that symlink with the real wad when you have it. A real file under the commercial name is never replaced. Heretic is different: `blasphem.wad` is downloaded, but no symlink is made, because zserv will not load it as `heretic.wad`. The summary says to set `-iwad blasphem.wad` or to supply the real IWAD. A FreeDoom or Blasphemer file this manager installed is fetched again when `FREEDOOM_VERSION` or `BLASPHEMER_VERSION` changes, and the new file replaces the old one even if a server still has it open. A file you put there yourself has no version stamp and is left alone. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD.
+`doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. When Doom or Doom II is missing, the FreeDoom file is fetched under its own name and the commercial name is a second hard link to that inode, so `-iwad doom.wad` opens a regular file. zserv rejects a symlink there. Replace `doom.wad` itself with the real wad when you have it; that drops one link and leaves `freedoom1.wad` in place. The same holds for `doom2.wad`. A file under the commercial name that is not that inode is the user's wad and is never replaced. An older symlink from a previous release is removed and recreated as the hard link. Heretic is different: `blasphem.wad` is downloaded, but no link is made, because zserv will not load it as `heretic.wad`. The summary says to set `-iwad blasphem.wad` or to supply the real IWAD. A FreeDoom or Blasphemer file this manager installed is fetched again when `FREEDOOM_VERSION` or `BLASPHEMER_VERSION` changes. The new bytes get a new inode. Every other name of the old inode is unlinked first, and each commercial name this run asked for is hard-linked again. Another server's name is restored when that server's own `getwads` runs. A running server keeps the old inode open, and the next start loads the new one. A file you put there yourself has no version stamp and is left alone. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD.
 
 GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.2: lowercase installed filenames, and the search list stored in `getwad.ini` beside the binary instead of `~/.getwad.ini` or `/usr/local/etc/getwad.ini`). That file ships in the release. It carries the master list plus `https://monkey.zdaemon.org/wads/`, which the published master list does not name. `rarefiles.com` is not in it. A checkout install compiles getwad and copies this ini next to the binary. The curl installer downloads both and stops if either is missing. `update-getwad` downloads the binary and the ini together when `getwad.version` is newer. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
 
