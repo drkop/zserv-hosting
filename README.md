@@ -171,20 +171,20 @@ Names come from `-iwad`, `-file` and `optional_wads`. A file already present is 
 
 | Asked for | What is fetched |
 | --- | --- |
-| `doom.wad`, `doom1.wad` already in `wads/` | nothing; that file is used |
-| `doom.wad`, `doom1.wad` missing | `freedoom1.wad` from the FreeDoom release |
-| `doom2.wad` already in `wads/` | nothing; that file is used |
-| `doom2.wad` missing | `freedoom2.wad` |
+| `doom.wad`, `doom1.wad` already a real file | nothing; that file is used |
+| `doom.wad`, `doom1.wad` missing | `freedoom1.wad`, then `doom.wad` becomes a symlink to it |
+| `doom2.wad` already a real file | nothing; that file is used |
+| `doom2.wad` missing | `freedoom2.wad`, then `doom2.wad` becomes a symlink to it |
 | `freedoom1.wad`, `freedoom2.wad`, `freedm.wad` | that file, from the same FreeDoom zip |
 | `tnt.wad`, `plutonia.wad` already in `wads/` | nothing; that file is used |
 | `tnt.wad`, `plutonia.wad` missing | listed in the summary. Final Doom has no free IWAD; the other wads are still fetched |
-| `heretic.wad`, `heretic1.wad` already in `wads/` | nothing; that file is used |
-| `heretic.wad`, `heretic1.wad` missing | listed in the summary. Use `-iwad blasphem.wad` for the free one |
+| `heretic.wad`, `heretic1.wad` already a real file | nothing; that file is used |
+| `heretic.wad`, `heretic1.wad` missing | `blasphem.wad`, then `heretic.wad` becomes a symlink to it |
 | `blasphem.wad`, `blasphemer.wad` | Blasphemer 0.1.8, installed as `blasphem.wad` |
 | `hexen.wad`, `strife.wad` and their expansions, if missing | listed in the summary. No finished free IWAD exists |
 | anything else | GetWAD searches the public wad indexes |
 
-`doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD, but the server itself still needs a wad on disk. The example therefore loads FreeDoom.
+`doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. When one is missing and a free stand-in exists, the free file is fetched under its own name and the commercial name is a symlink to it, so `-iwad doom.wad` resolves. Replace that symlink with the real wad when you have it. A real file under the commercial name is never replaced. The same is done for `heretic.wad`, which points at `blasphem.wad`. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD.
 
 GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.2: lowercase installed filenames, and the search list stored in `getwad.ini` beside the binary instead of `~/.getwad.ini` or `/usr/local/etc/getwad.ini`). That file ships in the release. It carries the master list plus `https://monkey.zdaemon.org/wads/`, which the published master list does not name. `rarefiles.com` is not in it. A checkout install compiles getwad and copies this ini next to the binary. The curl installer downloads both and stops if either is missing. `update-getwad` downloads the binary and the ini together when `getwad.version` is newer. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
 

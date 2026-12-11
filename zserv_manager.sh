@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.3"
+MANAGER_VERSION="1.0.4"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -737,14 +737,38 @@ print_wad_summary() {
     return 1
 }
 
-# A commercial IWAD the user already placed in WADDIR is kept and used.
-# FreeDoom is only the stand-in when that file is absent. Final Doom has none.
-freedoom_standin() {
+# Commercial name zserv looks up, and the free file that can stand in for it.
+# zserv opens the name in -iwad. A free file under its own name is invisible
+# to that lookup, so the commercial name becomes a symlink to the free file.
+# The user later replaces that symlink with the real wad.
+free_standin() {
     case "${1,,}" in
         doom.wad|doom1.wad) printf '%s\n' "freedoom1.wad" ;;
         doom2.wad) printf '%s\n' "freedoom2.wad" ;;
+        heretic.wad|heretic1.wad) printf '%s\n' "blasphem.wad" ;;
         *) return 1 ;;
     esac
+}
+
+# Link the commercial name at the free file. A real file already there is the
+# user's wad and is left alone. A symlink is replaced only when it does not
+# already point at the free file, so a later getwads does not undo the user.
+link_commercial_name() {
+    local asked="$1" standin="$2" path target
+    path="${WADDIR}/${asked}"
+    if [[ -L "$path" ]]; then
+        target="$(readlink "$path" || true)"
+        if [[ "$target" == "$standin" || "$target" == "${WADDIR}/${standin}" ]]; then
+            info "  ${asked} -> ${standin}"
+            return 0
+        fi
+        rm -f -- "$path"
+    elif [[ -e "$path" ]]; then
+        info "  ${asked} is a real file, left in place"
+        return 0
+    fi
+    ln -s -- "$standin" "$path" || return 1
+    info "  ${asked} -> ${standin} (replace this link with the real wad when you have it)"
 }
 
 # One FreeDoom zip for every missing member. A member that appeared while the
@@ -882,27 +906,31 @@ fetch_one_wad() {
 
 ensure_wads_for() {
     local name="$1"
-    local wad why=""
-    local -a needed=() freedoom=()
+    local wad why="" standin=""
+    local -a needed=() freedoom=() link_from=() link_to=()
     validate_server_name "$name" || die "Refusing unsafe server name: ${name}"
     [[ -d "${CFGDIR}/${name}" ]] || die "Config not found: ${CFGDIR}/${name}"
     mkdir -p "$WADDIR"
     MANUAL_WADS=()
     MANUAL_WHY=()
-    local list standin=""
+    local list
     if ! list="$(wads_required_by "$name")"; then
         return 1
     fi
     info "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
-        if wad_present "$wad"; then
+        # A real commercial file is the one zserv should load. A symlink is the
+        # stand-in from an earlier run and is checked again below.
+        if [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]]; then
             info "  ${wad} already in ${WADDIR}"
             continue
         fi
         why=""
-        if standin="$(freedoom_standin "$wad")"; then
-            info "ℹ️  ${wad} is not in ${WADDIR}; using ${standin} instead"
+        standin=""
+        if standin="$(free_standin "$wad")"; then
+            link_from+=("$wad")
+            link_to+=("$standin")
             wad="$standin"
             if wad_present "$wad"; then
                 info "  ${wad} already in ${WADDIR}"
@@ -910,8 +938,6 @@ ensure_wads_for() {
             fi
         elif [[ "${wad,,}" == "tnt.wad" || "${wad,,}" == "plutonia.wad" ]]; then
             why="Final Doom has no free IWAD"
-        elif [[ "${wad,,}" == "heretic.wad" || "${wad,,}" == "heretic1.wad" ]]; then
-            why="use blasphem.wad and set -iwad blasphem.wad"
         elif [[ "${wad,,}" == "hexen.wad" || "${wad,,}" == "hexdd.wad" || "${wad,,}" == "strife.wad" || "${wad,,}" == "strife1.wad" || "${wad,,}" == "voices.wad" ]]; then
             why="no finished free IWAD"
         fi
@@ -926,18 +952,25 @@ ensure_wads_for() {
         fi
     done <<<"$list"
 
-    if ((${#needed[@]} == 0)); then
-        print_wad_summary "$name"
-        return $?
-    fi
     # One zip covers every missing FreeDoom member. A failed member is recorded
     # and the other names are still fetched afterwards.
     if ((${#freedoom[@]})); then
         fetch_freedoom_members "${freedoom[@]}" || true
     fi
-    for wad in "${needed[@]}"; do
+    for wad in "${needed[@]+"${needed[@]}"}"; do
         is_freedoom_name "$wad" && continue
         fetch_one_wad "$wad" || true
+    done
+    # The commercial name is what -iwad asks for. Link it once the free file
+    # is on disk, including when that file was already there and nothing was
+    # downloaded. A real file under the commercial name is not replaced.
+    local i
+    for i in "${!link_from[@]}"; do
+        if wad_present "${link_to[$i]}"; then
+            link_commercial_name "${link_from[$i]}" "${link_to[$i]}" || true
+        else
+            manual_add "${link_from[$i]}" "free stand-in ${link_to[$i]} was not installed"
+        fi
     done
     print_wad_summary "$name"
 }

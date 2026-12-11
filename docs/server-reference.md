@@ -71,19 +71,19 @@ Free replacements, all BSD-licensed and published by the FreeDoom project:
 
 | Commercial file | Free stand-in | Notes |
 | --- | --- | --- |
-| `doom.wad`, `doom1.wad` | `freedoom1.wad` | Used only when the commercial file is absent |
-| `doom2.wad` | `freedoom2.wad` | Same. The example server asks for this directly |
+| `doom.wad`, `doom1.wad` | `freedoom1.wad` | Fetched when the commercial name is not a real file. `doom.wad` is then a symlink to `freedoom1.wad` |
+| `doom2.wad` | `freedoom2.wad` | Same, with the symlink named `doom2.wad` |
 | `freedm.wad` | `freedm.wad` | FreeDoom deathmatch IWAD; no commercial original |
 | `tnt.wad`, `plutonia.wad` | none | Final Doom. The summary asks for the file; the other wads are still fetched |
-| `heretic.wad`, `heretic1.wad` | none under that name | Blasphemer is `blasphem.wad`. zserv does not treat it as `heretic.wad`, so the response file must say `-iwad blasphem.wad` |
+| `heretic.wad`, `heretic1.wad` | `blasphem.wad` | Fetched when the commercial name is not a real file. `heretic.wad` is then a symlink to `blasphem.wad` |
 | `hexen.wad`, `hexdd.wad` | none | No finished free Hexen IWAD |
 | `strife.wad`, `voices.wad` | none | No finished free Strife IWAD |
 
-A commercial file that is already in `wads/` is never replaced or deleted.
+A commercial file that is already a regular file in `wads/` is never replaced or deleted. A symlink under that name is the stand-in and is what you replace with the real wad.
 
 Blasphemer 0.1.8, BSD-3-Clause: <https://github.com/Blasphemer/blasphemer/releases/download/v0.1.8/blasphem-0.1.8.zip>
 
-`auto_altwads 1` lets a client that only has FreeDoom join a server loaded with the commercial IWAD. It does not put the commercial file on the server. A server that should be playable without id's WADs must itself be started with `-iwad freedoom2.wad` (or `freedoom1.wad`).
+`auto_altwads 1` lets a client that only has FreeDoom join a server loaded with the commercial IWAD. It does not put the commercial file on the server. Until that file is supplied, `-iwad doom.wad` still starts because `doom.wad` is a symlink to `freedoom1.wad`. The same holds for `doom2.wad` and `heretic.wad`.
 
 Current FreeDoom release used by `getwads`: <https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip>
 
