@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.5"
+MANAGER_VERSION="1.0.6"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -293,37 +293,17 @@ mkdir -p "\${cfgdir}/log"
 cd "\$cfgdir" || exit 1
 ulimit -c 0
 
-cleanup() {
-    if [[ -n "\${child:-}" ]] && kill -0 "\$child" 2>/dev/null; then
-        kill -TERM "\$child" 2>/dev/null || true
-        wait "\$child" 2>/dev/null || true
-    fi
-}
-trap cleanup TERM INT HUP
-
-# getwads prints to the session, not the crash log. A missing file is
-# reported there and does not stop the rest of the list or this launcher.
+# getwads prints here before zserv takes the window. A missing file is
+# reported and does not stop the rest of the list or this launcher.
 echo "[\$(date '+%F %T')] Ensuring wads for \$name"
 "\$manager" getwads "\$name" || true
 
-while true; do
-    echo "[\$(date '+%F %T')] Starting \$name" >>"\$crashlog"
-    # The console stays in this tmux/screen window. crash.log only records
-    # the start and the exit, so a crash is still there after the pane scrolls.
-    "\$zserv" -waddir "\$waddir" @"\$rspfile" </dev/null &
-    child=\$!
-    wait "\$child"
-    code=\$?
-    child=""
-    echo "[\$(date '+%F %T')] zserv exited with code \$code" >>"\$crashlog"
-    crashcount=\$((crashcount + 1))
-    if (( crashcount >= maxcrash )); then
-        echo "[\$(date '+%F %T')] Max crash count (\$maxcrash) reached. Giving up." >>"\$crashlog"
-        exit 1
-    fi
-    echo "[\$(date '+%F %T')] Restarting in \${delay}s (attempt \$crashcount)" >>"\$crashlog"
-    sleep "\$delay"
-done
+# exec, not a child. The i386 zserv console attaches to the pty only when
+# zserv itself is the tmux/screen process. A shell that waits on it keeps the
+# pane and the console never shows. A crash ends the session; start-all,
+# including the ten-minute watchdog, opens a new one. That is the restart.
+echo "[\$(date '+%F %T')] Starting \$name" | tee -a "\$crashlog"
+exec "\$zserv" -waddir "\$waddir" @"\$rspfile"
 EOF
     chmod 700 "$launcher"
     printf '%s\n' "$launcher"
@@ -389,10 +369,15 @@ run_server() {
 
     case "$SESSION_TYPE" in
         tmux)
+            # remain-on-exit keeps the pane after zserv (now the pane process
+            # via exec) exits, so the console is still there to read.
             tmux new-session -d -s "$name" -- "$launcher"
+            tmux set-option -t "$name" remain-on-exit on
             ;;
         screen)
+            # zombie: the window stays, showing zserv's last screen, until quit.
             screen -dmS "$name" "$launcher"
+            screen -S "$name" -X zombie fe
             ;;
     esac
 }
