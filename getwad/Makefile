@@ -11,13 +11,12 @@
 # symlink (typical without libcurl-dev).
 
 CC      ?= cc
-# GETWAD_INI_PATH: upstream always reads and writes /usr/local/etc/getwad.ini.
-# A normal user cannot create that file, so the freshly downloaded search list
-# was discarded and the built-in stale pages were used instead. The default
-# keeps the list in the invoking user's home directory.
-GETWAD_INI_PATH ?= $(HOME)/.getwad.ini
+# The search list is getwad.ini next to the binary. Upstream always used
+# /usr/local/etc/getwad.ini, which a normal user cannot write, so a fetched
+# master list was discarded. A path baked from $(HOME) is just as wrong: a
+# release built on CI would keep the runner's home. The program finds the
+# file from its own path (see getwad_ini_beside_binary).
 CFLAGS  ?= -O2 -Wall -D__64_BIT__=1 \
-	-DGETWAD_INI_PATH=\"$(GETWAD_INI_PATH)\" \
 	-Wno-switch -Wno-unused-result -Wno-format-overflow \
 	-Wno-unused-but-set-variable -Wno-incompatible-pointer-types \
 	-Wno-discarded-qualifiers -Wno-unused-function \

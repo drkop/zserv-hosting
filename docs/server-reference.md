@@ -95,7 +95,7 @@ GetWAD finds a wad by name, downloads the archive, unpacks it and drops the wad 
 getwad [-d wad_directory] wad_name [wad_name ...]
 ```
 
-Exit status: 0 found, 2 not found, 1 usage or a missing wad directory. It contacts `getwad.zdaemon.org` for the search list, then the listed pages. It understands HTTP, HTTPS and FTP, and wad/pk3/pk7/zip. The copy built here writes the search list to `~/.getwad.ini` and stores downloaded files with lowercase names. Upstream 2.9 used `/usr/local/etc/getwad.ini` and kept the archive's own capitalization.
+Exit status: 0 found, 2 not found, 1 usage or a missing wad directory. It contacts `getwad.zdaemon.org` for the search list, then the listed pages. It understands HTTP, HTTPS and FTP, and wad/pk3/pk7/zip. The copy built here reads and writes `getwad.ini` beside the binary (the file shipped in the release, which also lists `https://monkey.zdaemon.org/wads/` and does not list `rarefiles.com`) and stores downloaded files with lowercase names. Upstream 2.9 used `/usr/local/etc/getwad.ini` and kept the archive's own capitalization.
 
 The manager calls it only for non-commercial names. A name in the commercial table above is fetched as FreeDoom instead.
 

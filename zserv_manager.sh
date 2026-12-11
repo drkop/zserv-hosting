@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.2"
+MANAGER_VERSION="1.0.3"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -1005,7 +1005,12 @@ update_getwad() {
     curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
+    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.ini"
+    curl -fL --retry 3 --retry-delay 2 --max-time 60 -o "${tmp}/getwad.ini" "$url" \
+        || die "Download failed: ${url}"
+    [[ -s "${tmp}/getwad.ini" ]] || die "Downloaded getwad.ini is empty"
     install -m 755 "${tmp}/getwad" "$GETWAD_BIN"
+    install -m 644 "${tmp}/getwad.ini" "${BINDIR}/getwad.ini"
     printf '%s\n' "$latest" >"${BINDIR}/getwad.version"
     if [[ -n "$current" ]]; then
         info "✅ getwad updated ${current} → ${latest}"

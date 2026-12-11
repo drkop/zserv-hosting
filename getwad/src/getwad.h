@@ -46,6 +46,9 @@ int getwad2_fetch(const char *wadname, const char *waddir,
                   const char *ini_name, const char *ini_section,
                   const char *server_search);
 
+/* Point the search list at getwad.ini beside the executable named by argv0. */
+void getwad_ini_beside_binary(const char *argv0);
+
 #endif
 
 #ifdef __cplusplus

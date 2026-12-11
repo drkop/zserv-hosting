@@ -33,10 +33,11 @@ jobs:
           install -m 755 getwad/getwad "$stage/getwad"
           cp getwad/COPYING "$stage/getwad-COPYING"
           cp getwad/VERSION "$stage/getwad.version"
+          cp getwad/getwad.ini "$stage/getwad.ini"
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/zserv-hosting-${GITHUB_REF_NAME}.tar.gz" zserv-hosting
           ( cd "$stage" && sha256sum zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad getwad ) > "$RUNNER_TEMP/SHA256SUMS"
           # install and update-getwad fetch these one by one. The archive stays for a manual unpack.
-          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$stage/zserv_manager.sh" "$stage/zserv_manager_install.sh" "$RUNNER_TEMP/"
+          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$stage/getwad.ini" "$stage/zserv_manager.sh" "$stage/zserv_manager_install.sh" "$RUNNER_TEMP/"
 
       - name: Publish
         uses: softprops/action-gh-release@v2
@@ -60,6 +61,7 @@ jobs:
             ${{ runner.temp }}/sounds_.wad
             ${{ runner.temp }}/getwad
             ${{ runner.temp }}/getwad.version
+            ${{ runner.temp }}/getwad.ini
             ${{ runner.temp }}/zserv_manager.sh
             ${{ runner.temp }}/zserv_manager_install.sh
           fail_on_unmatched_files: true

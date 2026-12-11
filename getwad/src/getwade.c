@@ -106,6 +106,8 @@ int main(int ac, char *av[])
 	int   i,n;
 	char  *wad_dir, *p, *q;
 
+	/* Search list is getwad.ini beside this binary, not a path baked at build. */
+	getwad_ini_beside_binary(av[0]);
 	wad_dir = NULL;
 	if (ac>1)
 	{
@@ -154,7 +156,7 @@ int main(int ac, char *av[])
 	if (n<0)
 	{
 		printf("The program has not been properly initialized.\n"
-		       "Edit /usr/local/etc/getwad.ini to specify the WAD directory.\n");
+		       "Pass the wad directory with -d, or set wad_dir in getwad.ini beside the program.\n");
 		return 1;
 	}
 	else if (n==0)

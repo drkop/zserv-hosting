@@ -61,12 +61,15 @@
 	#define SendMessage(hwnd,msg,wp,lp)
 	#define PostMessage(hwnd,msg,wp,lp)
 	#define lstrcmpi(a,b)  strcasecmp((a),(b))
-	/* Local build override. Upstream hardcodes /usr/local/etc/getwad.ini. */
-#ifdef GETWAD_INI_PATH
-	static const char      *g_ini_name = GETWAD_INI_PATH;
-#else
-	static const char      *g_ini_name = "/usr/local/etc/getwad.ini";
-#endif
+	/*
+	 * Upstream hardcodes /usr/local/etc/getwad.ini. A normal user cannot write
+	 * that file, and a path taken from $HOME at build time points at the wrong
+	 * home when the binary is built for a release. The file that ships with
+	 * this build is getwad.ini beside the executable. g_ini_buf is filled
+	 * before the first read.
+	 */
+	static char             g_ini_buf[MAX_PATH+1];
+	static const char      *g_ini_name = g_ini_buf;
 #endif
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -74,6 +77,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "getwad.h"
 #include "inet.h"
 #include "unzip.h"
@@ -140,9 +144,19 @@ static const char   *g_server_search = NULL;
  * Default search pages for getwad 1.x OR
  * when the master search list is not available.
  */
+/*
+ * Used only when the master list cannot be fetched.
+ * rarefiles.com was removed here: the domain was sold and no longer serves wads.
+ * monkey.zdaemon.org is not in the published master list, so it is kept as an
+ * extra page and added again after a master refresh (see below).
+ */
 static char *suggested[] = {
+	"http://downloads.zdaemon.org/wads/",
+	"http://duinj.af-domains.net/wads/",
+	"http://duinj.af-domains.net/downloads/tns/tns_wads/",
+	"http://doom.dogsoft.net/getwad.php?search=%s",
 	"http://lap.zdaemon.org/",
-	"http://www.rarefiles.com/download/",
+	"https://monkey.zdaemon.org/wads/",
 	NULL };
 
 static char *master_pages[] = {
@@ -202,6 +216,39 @@ static void strcpymax(char *dest,const char *src,int destsz)
 		n = destsz-1;
 	memcpy(dest,src,n);
 	dest[n] = '\0';
+}
+
+/*
+ * getwad.ini lives next to this executable. argv[0] is enough when the manager
+ * runs the binary by its full path. A bare name falls back to /proc/self/exe.
+ */
+void getwad_ini_beside_binary(const char *argv0)
+{
+	char  self[MAX_PATH+1];
+	char  *slash;
+	int   n;
+
+	self[0] = '\0';
+	if (argv0 && argv0[0])
+		strcpymax(self, argv0, sizeof(self));
+	if (!strchr(self, '/'))
+	{
+		n = (int) readlink("/proc/self/exe", self, sizeof(self)-1);
+		if (n > 0)
+			self[n] = '\0';
+		else
+			self[0] = '\0';
+	}
+	slash = strrchr(self, '/');
+	if (!slash)
+	{
+		strcpymax(g_ini_buf, "getwad.ini", sizeof(g_ini_buf));
+		return;
+	}
+	slash[1] = '\0';
+	strcpymax(g_ini_buf, self, sizeof(g_ini_buf));
+	n = (int) strlen(g_ini_buf);
+	strcpymax(g_ini_buf+n, "getwad.ini", sizeof(g_ini_buf)-n);
 }
 
 #if _WIN32
@@ -2182,6 +2229,12 @@ static void get_master_search_list(getwad_parms *gwp)
 				fprintf(f,"nmaster=%d\n",nmaster);
 				for (j=0; j<nmaster; j++)
 					fprintf(f,"master%03d=%s\n",j,master[j]);
+				/*
+				 * The published master list does not name monkey.zdaemon.org.
+				 * Keep it as an extra page or the refresh just above drops it.
+				 */
+				fprintf(f,"nextra=1\n");
+				fprintf(f,"extra000=https://monkey.zdaemon.org/wads/\n");
 				fclose(f);
 			}
 		}

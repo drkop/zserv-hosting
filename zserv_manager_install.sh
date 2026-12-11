@@ -153,6 +153,9 @@ build_getwad_from_tree() {
     built="${root}/getwad/getwad"
     [[ -x "$built" && -s "$built" ]] || die "getwad build produced no binary"
     install -m 755 "$built" "$GETWAD_BIN"
+    if [[ -f "${root}/getwad/getwad.ini" ]]; then
+        cp -p -- "${root}/getwad/getwad.ini" "${BINDIR}/getwad.ini"
+    fi
     if [[ -f "${root}/getwad/VERSION" ]]; then
         tr -d '[:space:]' <"${root}/getwad/VERSION" >"${BINDIR}/getwad.version"
         printf '\n' >>"${BINDIR}/getwad.version"
@@ -170,6 +173,10 @@ install_getwad_from_release() {
     fetch "getwad.version" "$ver"
     tr -d '[:space:]' <"$ver" >"${BINDIR}/getwad.version"
     printf '\n' >>"${BINDIR}/getwad.version"
+    rm -f -- "$ver"
+    ver="$(mktemp "${TMPDIR:-/tmp}/getwad.ini.XXXXXX")"
+    fetch "getwad.ini" "$ver"
+    install -m 644 "$ver" "${BINDIR}/getwad.ini"
     rm -f -- "$ver"
     info "✅ getwad installed at ${GETWAD_BIN}"
 }
