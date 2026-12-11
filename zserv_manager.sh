@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.1"
+MANAGER_VERSION="1.0.2"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
