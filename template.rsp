@@ -1,5 +1,5 @@
--cfg duel_map01.cfg
--iwad doom2.wad
+-cfg example.cfg
+-iwad freedoom2.wad
 -file bfg_training.wad sounds_.wad
 -log
 -clog

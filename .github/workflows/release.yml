@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    tags:
+      # Glob, not a regex. v1.2.3 matches. getwad-v2.9.1 does not, so it cannot become "latest".
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match MANAGER_VERSION
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          file=$(sed -n 's/^MANAGER_VERSION="\([0-9.]*\)"$/\1/p' zserv_manager.sh)
+          test -n "$file"
+          test "$tag" = "$file"
+
+      - name: Build getwad
+        run: make -C getwad
+
+      - name: Pack the release
+        run: |
+          stage="$RUNNER_TEMP/zserv-hosting"
+          mkdir -p "$stage"
+          cp zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad LICENSE README.md "$stage/"
+          install -m 755 getwad/getwad "$stage/getwad"
+          cp getwad/COPYING "$stage/getwad-COPYING"
+          cp getwad/VERSION "$stage/getwad.version"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/zserv-hosting-${GITHUB_REF_NAME}.tar.gz" zserv-hosting
+          ( cd "$stage" && sha256sum zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad getwad ) > "$RUNNER_TEMP/SHA256SUMS"
+          # install and update-getwad fetch these one by one. The archive stays for a manual unpack.
+          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$RUNNER_TEMP/"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          name: zserv-hosting ${{ github.ref_name }}
+          make_latest: true
+          body: |
+            Files are published individually so `install` can fetch each one.
+            The archive is the same set, packed for a manual download.
+            getwad stays under getwad-COPYING.
+
+            bash <(curl -fsSL https://raw.githubusercontent.com/drkop/zserv-hosting/${{ github.ref_name }}/zserv_manager.sh) install
+            The same install, without process substitution:
+            curl -fsSL https://raw.githubusercontent.com/drkop/zserv-hosting/${{ github.ref_name }}/zserv_manager.sh | { f=$(mktemp); cat >"$f"; bash "$f" install; s=$?; rm -f "$f"; exit "$s"; }
+          files: |
+            ${{ runner.temp }}/zserv-hosting-${{ github.ref_name }}.tar.gz
+            ${{ runner.temp }}/SHA256SUMS
+            ${{ runner.temp }}/template.cfg
+            ${{ runner.temp }}/template.rsp
+            ${{ runner.temp }}/bfg_training.wad
+            ${{ runner.temp }}/sounds_.wad
+            ${{ runner.temp }}/getwad
+            ${{ runner.temp }}/getwad.version
+          fail_on_unmatched_files: true

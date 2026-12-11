@@ -1,0 +1,11 @@
+# Runtime files if the manager is pointed at the checkout.
+bin/
+cfg/
+logs/
+log/
+run/
+# Built GetWAD binary. Sources stay tracked; release artifacts do not.
+/getwad/getwad
+*.log
+*.gz
+*~
