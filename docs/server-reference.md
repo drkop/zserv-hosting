@@ -74,7 +74,7 @@ Free replacements, all BSD-licensed and published by the FreeDoom project:
 | `doom.wad`, `doom1.wad` | `freedoom1.wad` | Used only when the commercial file is absent |
 | `doom2.wad` | `freedoom2.wad` | Same. The example server asks for this directly |
 | `freedm.wad` | `freedm.wad` | FreeDoom deathmatch IWAD; no commercial original |
-| `tnt.wad`, `plutonia.wad` | none | Final Doom. Supply the file or the start fails |
+| `tnt.wad`, `plutonia.wad` | none | Final Doom. The summary asks for the file; the other wads are still fetched |
 | `heretic.wad`, `heretic1.wad` | none under that name | Blasphemer is `blasphem.wad`. zserv does not treat it as `heretic.wad`, so the response file must say `-iwad blasphem.wad` |
 | `hexen.wad`, `hexdd.wad` | none | No finished free Hexen IWAD |
 | `strife.wad`, `voices.wad` | none | No finished free Strife IWAD |
@@ -101,5 +101,5 @@ The manager calls it only for non-commercial names. A name in the commercial tab
 
 Where the `getwad` binary itself comes from depends on how the manager was installed:
 
-- `./zserv_manager.sh install` inside a checkout runs `make -C getwad`. That needs `cc`, `make`, `libcurl` and the zlib headers (`zlib1g-dev` on Debian). It does not download a binary, and it does not fall back to a download if the build fails.
-- The curl install has no sources. `releases/latest/download/zserv_manager.sh` redirects to the release marked `latest`; the script is saved to a file and run from that file. It then downloads `getwad` from `releases/download/v<MANAGER_VERSION>/` and stops if it is missing. It never compiles. `releases/download/latest/` (the word in the tag position) is a 404 and is not used.
+- `./zserv_manager_install.sh` inside a checkout runs `make -C getwad`. That needs `cc`, `make`, `libcurl` and the zlib headers (`zlib1g-dev` on Debian). It does not download a binary, and it does not fall back to a download if the build fails.
+- `curl -fsSL .../releases/latest/download/zserv_manager_install.sh | bash` has no sources. The installer downloads `getwad` from the release marked `latest` and stops if it is missing. It never compiles. `releases/download/latest/` (the word in the tag position) is a 404 and is not used.

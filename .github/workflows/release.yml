@@ -29,14 +29,14 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/zserv-hosting"
           mkdir -p "$stage"
-          cp zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad LICENSE README.md "$stage/"
+          cp zserv_manager.sh zserv_manager_install.sh template.cfg template.rsp bfg_training.wad sounds_.wad LICENSE README.md "$stage/"
           install -m 755 getwad/getwad "$stage/getwad"
           cp getwad/COPYING "$stage/getwad-COPYING"
           cp getwad/VERSION "$stage/getwad.version"
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/zserv-hosting-${GITHUB_REF_NAME}.tar.gz" zserv-hosting
           ( cd "$stage" && sha256sum zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad getwad ) > "$RUNNER_TEMP/SHA256SUMS"
           # install and update-getwad fetch these one by one. The archive stays for a manual unpack.
-          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$stage/zserv_manager.sh" "$RUNNER_TEMP/"
+          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$stage/zserv_manager.sh" "$stage/zserv_manager_install.sh" "$RUNNER_TEMP/"
 
       - name: Publish
         uses: softprops/action-gh-release@v2
@@ -44,12 +44,13 @@ jobs:
           name: zserv-hosting ${{ github.ref_name }}
           make_latest: true
           body: |
-            Files are published individually so `install` can fetch each one.
+            Files are published individually so zserv_manager_install.sh can fetch each one.
             The archive is the same set, packed for a manual download.
             getwad stays under getwad-COPYING.
 
-            curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager.sh | { f=$(mktemp); cat >"$f"; bash "$f" install; s=$?; rm -f "$f"; exit "$s"; }
-            releases/latest/download/ follows the release marked latest. The script then fetches the other files from releases/download/${{ github.ref_name }}/, the tag stored in its own MANAGER_VERSION.
+            curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
+            The installer downloads zserv_manager.sh and the other files from releases/latest/download/. That follows the release marked latest. releases/download/latest/ is a 404 and is not used.
+            zserv_manager.sh has no install command. update-self checks this release's tag before replacing the installed script through a temp file.
           files: |
             ${{ runner.temp }}/zserv-hosting-${{ github.ref_name }}.tar.gz
             ${{ runner.temp }}/SHA256SUMS
@@ -60,4 +61,5 @@ jobs:
             ${{ runner.temp }}/getwad
             ${{ runner.temp }}/getwad.version
             ${{ runner.temp }}/zserv_manager.sh
+            ${{ runner.temp }}/zserv_manager_install.sh
           fail_on_unmatched_files: true

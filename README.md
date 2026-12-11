@@ -1,6 +1,6 @@
 # zserv-hosting
 
-A user-level ZDaemon server manager. It installs itself into `~/bin`, keeps one `tmux` or `screen` session per server, restarts a crashed `zserv` up to a limit, updates the Linux server binary, and rotates logs. Scheduled work is a marked block in the installing user's crontab.
+A user-level ZDaemon server manager. `zserv_manager_install.sh` puts the manager into `~/bin`. `zserv_manager.sh` then keeps one `tmux` or `screen` session per server, restarts a crashed `zserv` up to a limit, updates itself, updates the Linux server binary, and rotates logs. Scheduled work is a marked block in the installing user's crontab.
 
 The Linux `zserv` binary published by ZDaemon is a 32-bit executable. On a 64-bit host it needs the i386 dynamic linker and C++ runtime. The manager itself does not install those packages.
 
@@ -42,41 +42,41 @@ Official builds: <https://www.zdaemon.org/?CMD=downloads>
 
 ## Install
 
-From the repository:
-
-```bash
-git clone https://github.com/drkop/zserv-hosting.git
-cd zserv-hosting
-./zserv_manager.sh install
-```
-
-A checkout has `getwad/Makefile` and the sources, so this install compiles `getwad` with `make` and does not download it. That needs `cc`, `make`, the libcurl shared library, `zlib1g-dev` (the `zlib.h` header) and `zlib1g`. Templates and the bundled wads are copied from the checkout. There is no download to fall back on if the build fails.
+Installation is only `zserv_manager_install.sh`. `zserv_manager.sh` has no `install` command. The two entry points are the same script.
 
 From the release, without cloning:
 
 ```bash
-curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager.sh \
-  | { f=$(mktemp); cat >"$f"; bash "$f" install; s=$?; rm -f "$f"; exit "$s"; }
+curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
 ```
 
-`releases/latest/download/` is how a user always gets the current script. GitHub redirects that URL to the release marked `latest`, so the command does not name a version. The file has to land on disk before bash runs it. `bash <(curl ...)` and plain `bash -s` do not: bash reads the script from a pipe, and by the time `install` copies `$0` that pipe is already consumed, so `~/bin/zserv_manager.sh` would be empty.
+`releases/latest/download/` follows the release GitHub marks `latest`, so the command does not name a version. The installer downloads `zserv_manager.sh`, the templates, the bundled wads, and `getwad`, and writes each one where it belongs. It never copies itself. That is what makes `curl | bash` safe: an installer that tried to install its own text out of the pipe would save an empty file, because bash has already consumed the pipe.
 
-The two paths are not the same word. `releases/download/latest/<file>` (latest in the tag position) is a 404, and so is `raw.githubusercontent.com/.../latest/`. Only `releases/latest/download/<file>` follows the flag.
+`releases/download/latest/<file>` (the word in the tag position) is a 404. Only `releases/latest/download/<file>` follows the flag.
 
-What that script downloads next is pinned, not floating. `RELEASE_TAG` defaults to `v` plus `MANAGER_VERSION` inside the file just fetched, and templates, `bfg_training.wad`, `sounds_.wad`, and `getwad` come from `releases/download/vX.Y.Z/`. A script from the 1.0.0 release therefore installs the 1.0.0 files even after a newer release has taken the `latest` mark. `update-self` is what replaces the script.
+This path never compiles. There is no checkout and no compiler step to fall back to. If a release file cannot be downloaded, the installer stops.
 
-This path never compiles. There is no checkout and no compiler step to fall back to. If a release file cannot be downloaded, `install` stops.
+From a git checkout the same installer copies the files beside it and builds `getwad`:
 
-`install` is safe to repeat.
+```bash
+git clone https://github.com/drkop/zserv-hosting.git
+cd zserv-hosting
+./zserv_manager_install.sh
+```
+
+A checkout has `getwad/Makefile` and the sources, so this run compiles `getwad` with `make` and does not download it. That needs `cc`, `make`, the libcurl shared library, `zlib1g-dev` (the `zlib.h` header) and `zlib1g`. Templates and the bundled wads are copied from the checkout. There is no download to fall back on if the build fails, and a checkout is not used as a fallback when the release download fails.
+
+The installer is safe to repeat.
 
 - The same script at `~/bin/zserv_manager.sh` is left in place.
 - A different script already there is refused until you pass `--force`.
+- An example config that already exists is not overwritten.
 - Crontab entries live between `# BEGIN zserv-hosting` and `# END zserv-hosting` and are replaced as a block, so other user jobs are kept. An empty crontab is not an error.
 - `~/bin` is appended to `PATH` from `~/.profile` for new login shells.
-- If `~/zserv-hosting/bin/zserv` is missing, the latest `zserv*_linux26.tgz` is downloaded.
+- If `~/zserv-hosting/bin/zserv` is missing, the installed manager downloads the latest `zserv*_linux26.tgz`.
 
 ```bash
-./zserv_manager.sh install --force
+./zserv_manager_install.sh --force
 ```
 
 ## Commands
@@ -87,17 +87,16 @@ zserv_manager.sh <command>
 
 | Command | What it does |
 | --- | --- |
-| `install [--force]` | Install the manager, cron block, example server, bundled WADs, and `zserv` if missing. A checkout builds `getwad`; a curl install only downloads it |
 | `start-all` | Start every enabled server that is not already in a session |
 | `stop-all` | Stop the session of every known server |
 | `restart` | `stop-all`, then `start-all`. Disabled servers stay down |
 | `status` | Show running, stopped, disabled, or incomplete |
 | `update` | Update the manager, `zserv`, and `getwad`. One failure does not skip the others |
-| `update-self` | Replace `~/bin/zserv_manager.sh` when the latest `v*` release is newer. The previous script is kept beside it |
+| `update-self` | Ask GitHub which release is marked `latest`. When its tag is newer than `MANAGER_VERSION`, download that script to a temp file, check it, and replace `~/bin/zserv_manager.sh`. The previous script is kept beside it |
 | `update-zserv` | Download the latest linux26 build and replace `zserv` when its embedded version differs |
 | `update-getwad` | Download `getwad` from the release marked `latest` when its `getwad.version` is newer than the installed one |
-| `getwads <name>` | Download missing wads for one server |
-| `getwads --all` | Download missing wads for every server directory. One failure does not skip the rest |
+| `getwads <name>` | Download missing wads for one server. Files already in `wads/` are skipped. One failure does not stop the rest, and the end lists what to copy by hand |
+| `getwads --all` | The same for every server directory, with one summary per server |
 | `rotate` | Copytruncate logs, gzip the copies, delete archives older than 30 days |
 | `help` | Print the same summary the script prints |
 
@@ -164,7 +163,9 @@ Do not point two servers at the same `-port`.
 
 ## Wads
 
-`start-all` opens the session first. Inside it, before `zserv` is executed, the launcher runs `getwads <name>`. Missing files are downloaded into `wads/` and the server waits in that same `tmux` or `screen` session. If a download fails, `zserv` is not started and the reason is appended to `cfg/<name>/log/crash.log`. `getwads --all` does the same check for every server directory without starting them. A directory may still be named `all`; the flag is what means every server.
+`start-all` opens the session first. Inside it, before `zserv` is executed, the launcher runs `getwads <name>` and leaves that output on the session itself, not in `crash.log`. Attach to the session and that is what you see. A file that is already in `wads/` (a non-empty file, or a symlink that resolves) is not downloaded again. An empty file is not treated as present.
+
+One missing file does not stop the others. FreeDoom members share one zip, then each remaining name is fetched on its own. GetWAD's own search pages and transfer progress are discarded. The session shows only the manager's steps: already present, downloading, installed, or not found. At the end one summary lists every name that still has to be copied into `wads/` by hand, with the reason. `zserv` is started afterwards either way. `getwads --all` does the same check for every server directory without starting them, and prints one summary per server. A directory may still be named `all`; the flag is what means every server.
 
 Names come from `-iwad`, `-file` and `optional_wads`. A file already present is left alone.
 
@@ -176,22 +177,22 @@ Names come from `-iwad`, `-file` and `optional_wads`. A file already present is 
 | `doom2.wad` missing | `freedoom2.wad` |
 | `freedoom1.wad`, `freedoom2.wad`, `freedm.wad` | that file, from the same FreeDoom zip |
 | `tnt.wad`, `plutonia.wad` already in `wads/` | nothing; that file is used |
-| `tnt.wad`, `plutonia.wad` missing | the start fails. Final Doom has no free IWAD |
+| `tnt.wad`, `plutonia.wad` missing | listed in the summary. Final Doom has no free IWAD; the other wads are still fetched |
 | `heretic.wad`, `heretic1.wad` already in `wads/` | nothing; that file is used |
-| `heretic.wad`, `heretic1.wad` missing | the start fails. Use `-iwad blasphem.wad` for the free one |
+| `heretic.wad`, `heretic1.wad` missing | listed in the summary. Use `-iwad blasphem.wad` for the free one |
 | `blasphem.wad`, `blasphemer.wad` | Blasphemer 0.1.8, installed as `blasphem.wad` |
-| `hexen.wad`, `strife.wad` and their expansions, if missing | the start fails. No finished free IWAD exists |
+| `hexen.wad`, `strife.wad` and their expansions, if missing | listed in the summary. No finished free IWAD exists |
 | anything else | GetWAD searches the public wad indexes |
 
 `doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD, but the server itself still needs a wad on disk. The example therefore loads FreeDoom.
 
-GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.1: lowercase installed filenames, and the search list stored in `~/.getwad.ini` instead of `/usr/local/etc`). A checkout compiles it during `install`. A curl install does not: it downloads the binary published with this script's own `vX.Y.Z` tag, and stops if that file is missing. `update-getwad` also only downloads; it never compiles. It asks the releases API which release is marked `latest`, then downloads that tag's `getwad` when `getwad.version` is newer. There is no separate workflow for a `getwad-v*` tag. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
+GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.1: lowercase installed filenames, and the search list stored in `~/.getwad.ini` instead of `/usr/local/etc`). A checkout install compiles it. The curl installer does not: it downloads the `getwad` of the release marked `latest`, and stops if that file is missing. `update-getwad` also only downloads; it never compiles. It asks the releases API which release is marked `latest`, then downloads that tag's `getwad` when `getwad.version` is newer. There is no separate workflow for a `getwad-v*` tag. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
 
 Server cvars, the command line and the upstream `zserv.cfg` notes are in [docs/server-reference.md](docs/server-reference.md).
 
 ## Cron
 
-`install` writes this block for the current user:
+`zserv_manager_install.sh` writes this block for the current user:
 
 ```cron
 # BEGIN zserv-hosting
@@ -204,7 +205,7 @@ HOME=/home/you
 # END zserv-hosting
 ```
 
-`PATH` and `HOME` are set inside the block because cron's own environment is too small for `tmux` and `$HOME`. Re-running `install` refreshes the block and leaves every other crontab line alone.
+`PATH` and `HOME` are set inside the block because cron's own environment is too small for `tmux` and `$HOME`. Re-running the installer refreshes the block and leaves every other crontab line alone.
 
 Check it with `crontab -l`. `@reboot` runs only when the cron daemon starts at boot, and only for this user.
 
@@ -225,14 +226,13 @@ Each launcher is `cfg/<name>/launcher.sh`. It is rewritten when that server star
 | Variable | Default | Role |
 | --- | --- | --- |
 | `INSTALL_DIR` | `~/zserv-hosting` | Root of bin, cfg, wads, logs, run |
-| `USERBIN` | `~/bin` | Where `install` copies this script |
+| `USERBIN` | `~/bin` | Where `zserv_manager_install.sh` puts the manager |
 | `ZSERV_BIN` | `$INSTALL_DIR/bin/zserv` | Server binary |
 | `SESSION_TYPE` | unset | `tmux` or `screen`; otherwise autodetect |
 | `MAXCRASH` | `10` | Restarts inside one launcher process |
 | `RESTART_DELAY` | `10` | Seconds between those restarts |
 | `ZSERV_DOWNLOADS_URL` | ZDaemon downloads page | Used by `update-zserv` |
-| `RELEASE_TAG` | `v` + `MANAGER_VERSION` | Tag whose templates, wads, and `getwad` `install` downloads. The install command itself uses `releases/latest/download/` so it tracks the newest script. Set `vX.Y.Z` to pin the other files |
-| `GETWAD_REPO` | `drkop/zserv-hosting` | GitHub repo of the `v*` releases |
+| `GETWAD_REPO` | `drkop/zserv-hosting` | GitHub repo whose `latest` release the installer, `update-self`, and `update-getwad` read |
 
 ## Cutting a release
 
@@ -251,13 +251,13 @@ git push origin v1.0.0
 
 Pushing that tag runs `.github/workflows/release.yml`. The job checks the tag against `MANAGER_VERSION`, builds `getwad`, and publishes one GitHub release. The release is marked `latest`. That mark is what `releases/latest/download/<file>` and the releases API follow. `update-self` reads the tag name from the API. A direct asset URL stays `releases/download/vX.Y.Z/<file>`: putting the word `latest` in the tag position returns 404.
 
-The published files are `zserv_manager.sh` (so the `latest` install URL has something to redirect to), `template.cfg`, `template.rsp`, `bfg_training.wad`, `sounds_.wad`, `getwad`, `getwad.version`, plus `zserv-hosting-vX.Y.Z.tar.gz` and `SHA256SUMS` for a manual download.
+The published files are `zserv_manager_install.sh` (the only installer, and the `curl | bash` entry point), `zserv_manager.sh`, `template.cfg`, `template.rsp`, `bfg_training.wad`, `sounds_.wad`, `getwad`, `getwad.version`, plus `zserv-hosting-vX.Y.Z.tar.gz` and `SHA256SUMS` for a manual download.
 
-The script then downloads `releases/download/vX.Y.Z/`, because `RELEASE_TAG` defaults to `v` plus the `MANAGER_VERSION` compiled into it. An older tag stays downloadable. It stops being the one the install URL and `update-self` offer as soon as a newer `v*` release is marked `latest`.
+The installer reads every one of those through `releases/latest/download/`, so a `curl | bash` install always takes whatever release currently holds the mark. `update-self` asks the API for that release's tag first, compares it with `MANAGER_VERSION` in the installed script, and only then downloads `zserv_manager.sh` into a temp file. The temp file is checked (version and `bash -n`) and replaces `~/bin/zserv_manager.sh` only when the tag is newer. The previous script is kept beside it. An older tag stays downloadable. It stops being the one either command offers as soon as a newer `v*` release is marked `latest`.
 
 Do not tag `getwad-v*`. Nothing listens for it. The release workflow listens for the glob `v[0-9]*.[0-9]*.[0-9]*`, which is `v1.2.3` and not `getwad-v2.9.1`. A GetWAD-style tag publishes nothing and cannot take the `latest` mark. The `getwad` binary is built as part of the `vX.Y.Z` release.
 
-To publish `1.0.1` later, change `MANAGER_VERSION`, commit, tag `v1.0.1`, and push the tag the same way. The new release takes the `latest` mark, so the install command starts returning that script. Installed copies pick it up with `update` or `update-self`.
+To publish `1.0.1` later, change `MANAGER_VERSION`, commit, tag `v1.0.1`, and push the tag the same way. The new release takes the `latest` mark, so the install command starts installing that release. Installed copies pick the new manager up with `update` or `update-self`.
 
 ## License
 

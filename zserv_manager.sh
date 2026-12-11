@@ -4,7 +4,8 @@
 MANAGER_VERSION="1.0.1"
 #
 # ZDaemon unified server manager and watchdog.
-# Installs itself, keeps servers running, updates zserv, and rotates logs.
+# Keeps servers running, updates itself, updates zserv, and rotates logs.
+# First install is zserv_manager_install.sh, not this file.
 #
 # Originally based on the ZDaemon server invocation script with auto-recovery,
 # crash logging, and an upper crash limit.
@@ -39,26 +40,20 @@ MAXCRASH="${MAXCRASH:-10}"
 RESTART_DELAY="${RESTART_DELAY:-10}"
 USERBIN="${USERBIN:-${HOME}/bin}"
 MANAGER_NAME="zserv_manager.sh"
+INSTALLER_NAME="zserv_manager_install.sh"
 ZSERV_DOWNLOADS_URL="${ZSERV_DOWNLOADS_URL:-https://www.zdaemon.org/?CMD=downloads}"
 # GitHub repo that publishes the v* release. getwad is one file of that release.
 GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
 GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
-# Release assets are addressed by a real tag (v1.2.3). GitHub's "latest" is only
-# a flag on the newest v* release: /releases/latest and the API follow it, but
-# /releases/download/latest/<file> is a 404. The tag baked into this script is
-# the one its own files were published under. RELEASE_TAG overrides that.
-RELEASE_TAG="${RELEASE_TAG:-v${MANAGER_VERSION}}"
-RELEASE_BASE="${RELEASE_BASE:-https://github.com/${GETWAD_REPO}/releases/download/${RELEASE_TAG}}"
-RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/${GETWAD_REPO}}"
+# releases/latest/download/<file> follows the release GitHub marks latest.
+# releases/download/latest/<file> is a 404: "latest" is a flag, not a tag.
+LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
 # FreeDoom is the free stand-in for commercial id Software IWADs.
 FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.13.0}"
 FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
 # Blasphemer is the free Heretic IWAD. zserv only accepts it under its own name.
 BLASPHEMER_VERSION="${BLASPHEMER_VERSION:-0.1.8}"
 BLASPHEMER_URL="${BLASPHEMER_URL:-https://github.com/Blasphemer/blasphemer/releases/download/v${BLASPHEMER_VERSION}/blasphem-${BLASPHEMER_VERSION}.zip}"
-
-CRON_MARK_BEGIN="# BEGIN zserv-hosting"
-CRON_MARK_END="# END zserv-hosting"
 
 # Populated by detect_session_type. An inherited empty value is "auto".
 SESSION_TYPE="${SESSION_TYPE:-}"
@@ -131,7 +126,7 @@ require_session() {
 }
 
 require_layout() {
-    [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}. Run: $0 install"
+    [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}. Run ${INSTALLER_NAME} first."
     [[ -x "$ZSERV_BIN" ]] || die "zserv binary not found: ${ZSERV_BIN}. Run: $0 update"
 }
 
@@ -306,11 +301,10 @@ cleanup() {
 }
 trap cleanup TERM INT HUP
 
-echo "[\$(date '+%F %T')] Ensuring wads for \$name" >>"\$crashlog"
-if ! "\$manager" getwads "\$name" >>"\$crashlog" 2>&1; then
-    echo "[\$(date '+%F %T')] Wad fetch failed. Not starting zserv." >>"\$crashlog"
-    exit 1
-fi
+# getwads prints to the session, not the crash log. A missing file is
+# reported there and does not stop the rest of the list or this launcher.
+echo "[\$(date '+%F %T')] Ensuring wads for \$name"
+"\$manager" getwads "\$name" || true
 
 while true; do
     echo "[\$(date '+%F %T')] Starting \$name" >>"\$crashlog"
@@ -705,6 +699,44 @@ wads_required_by() {
     done
 }
 
+# A regular file or a symlink with a target. An empty leftover is not "present":
+# it is removed so the download can replace it.
+wad_present() {
+    local path="${WADDIR}/$1"
+    if [[ -L "$path" && ! -e "$path" ]]; then
+        rm -f -- "$path"
+        return 1
+    fi
+    [[ -e "$path" && -s "$path" ]]
+}
+
+# Names the operator has to copy by hand. Filled while a server's wads are
+# fetched, then printed once at the end. Cleared at the start of each server.
+MANUAL_WADS=()
+MANUAL_WHY=()
+
+manual_add() {
+    local wad="$1" why="$2" i
+    for i in "${!MANUAL_WADS[@]}"; do
+        [[ "${MANUAL_WADS[$i]}" == "$wad" ]] && return 0
+    done
+    MANUAL_WADS+=("$wad")
+    MANUAL_WHY+=("$why")
+}
+
+print_wad_summary() {
+    local name="$1" i
+    if ((${#MANUAL_WADS[@]} == 0)); then
+        info "✅ Wads for ${name} are ready"
+        return 0
+    fi
+    info "⚠️  Put these into ${WADDIR} by hand:"
+    for i in "${!MANUAL_WADS[@]}"; do
+        info "    ${MANUAL_WADS[$i]}  (${MANUAL_WHY[$i]})"
+    done
+    return 1
+}
+
 # A commercial IWAD the user already placed in WADDIR is kept and used.
 # FreeDoom is only the stand-in when that file is absent. Final Doom has none.
 freedoom_standin() {
@@ -715,114 +747,199 @@ freedoom_standin() {
     esac
 }
 
+# One FreeDoom zip for every missing member. A member that appeared while the
+# zip was downloading is left untouched. Failure is reported, not fatal: the
+# caller keeps going with the next wad.
 fetch_freedoom_members() {
     local -a wanted=("$@")
+    local -a still=()
     local tmp zip member
-    need_cmd curl
-    need_cmd unzip
+    local rc=0
+    for member in "${wanted[@]}"; do
+        if wad_present "$member"; then
+            info "  ${member} already in ${WADDIR}"
+        else
+            still+=("$member")
+        fi
+    done
+    ((${#still[@]})) || return 0
+    need_cmd curl || return 1
+    need_cmd unzip || return 1
     mkdir -p "$WADDIR"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/freedoom.XXXXXX")"
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/freedoom.zip"
     info "⬇️  FreeDoom ${FREEDOOM_VERSION}"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$FREEDOOM_URL" \
-        || die "FreeDoom download failed: ${FREEDOOM_URL}"
-    for member in "${wanted[@]}"; do
-        [[ -e "${WADDIR}/${member}" ]] && continue
-        unzip -p "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" >"${WADDIR}/${member}.partial" \
-            || die "FreeDoom archive has no ${member}"
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$FREEDOOM_URL"; then
+        info "❌ FreeDoom download failed"
+        for member in "${still[@]}"; do
+            manual_add "$member" "FreeDoom download failed"
+        done
+        return 1
+    fi
+    for member in "${still[@]}"; do
+        if wad_present "$member"; then
+            info "  ${member} already in ${WADDIR}"
+            continue
+        fi
+        if ! unzip -p "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" >"${WADDIR}/${member}.partial"; then
+            rm -f -- "${WADDIR}/${member}.partial"
+            info "❌ FreeDoom archive has no ${member}"
+            manual_add "$member" "not in the FreeDoom archive"
+            rc=1
+            continue
+        fi
+        if [[ ! -s "${WADDIR}/${member}.partial" ]]; then
+            rm -f -- "${WADDIR}/${member}.partial"
+            info "❌ FreeDoom archive has no ${member}"
+            manual_add "$member" "not in the FreeDoom archive"
+            rc=1
+            continue
+        fi
         mv -f -- "${WADDIR}/${member}.partial" "${WADDIR}/${member}"
         info "  installed ${member}"
     done
+    return "$rc"
 }
 
 fetch_blasphemer() {
     local tmp zip
-    [[ -e "${WADDIR}/blasphem.wad" ]] && return 0
-    need_cmd curl
-    need_cmd unzip
+    if wad_present "blasphem.wad"; then
+        info "  blasphem.wad already in ${WADDIR}"
+        return 0
+    fi
+    need_cmd curl || return 1
+    need_cmd unzip || return 1
     mkdir -p "$WADDIR"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/blasphemer.XXXXXX")"
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/blasphem.zip"
     info "⬇️  Blasphemer ${BLASPHEMER_VERSION}"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL" \
-        || die "Blasphemer download failed: ${BLASPHEMER_URL}"
-    unzip -p "$zip" "blasphem.wad" >"${WADDIR}/blasphem.wad.partial" \
-        || die "Blasphemer archive has no blasphem.wad"
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL"; then
+        rm -f -- "${WADDIR}/blasphem.wad.partial"
+        info "❌ Blasphemer download failed"
+        return 1
+    fi
+    if ! unzip -p "$zip" "blasphem.wad" >"${WADDIR}/blasphem.wad.partial" \
+        || [[ ! -s "${WADDIR}/blasphem.wad.partial" ]]; then
+        rm -f -- "${WADDIR}/blasphem.wad.partial"
+        info "❌ Blasphemer archive has no blasphem.wad"
+        return 1
+    fi
     mv -f -- "${WADDIR}/blasphem.wad.partial" "${WADDIR}/blasphem.wad"
     info "  installed blasphem.wad"
 }
 
+# getwad prints a search page and a transfer progress line for every mirror.
+# None of that belongs in the session. Its exit status is the result.
+run_getwad_quiet() {
+    local wad="$1" log
+    log="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX.log")"
+    if "$GETWAD_BIN" -d "$WADDIR" "$wad" >"$log" 2>&1; then
+        rm -f -- "$log"
+        return 0
+    fi
+    rm -f -- "$log"
+    return 1
+}
+
+# Download one missing wad. Return 0 when the file is in WADDIR afterwards.
+# Never abort the caller: a failed download is one line, then the next wad.
 fetch_one_wad() {
     local wad="$1"
-    [[ -e "${WADDIR}/${wad}" ]] && return 0
+    if wad_present "$wad"; then
+        info "  ${wad} already in ${WADDIR}"
+        return 0
+    fi
     mkdir -p "$WADDIR"
     if is_freedoom_name "$wad"; then
-        fetch_freedoom_members "$wad"
-        return 0
+        fetch_freedoom_members "$wad" && wad_present "$wad"
+        return $?
     fi
     if is_blasphemer_name "$wad"; then
-        fetch_blasphemer
-        [[ -e "${WADDIR}/blasphem.wad" ]] || die "blasphem.wad was not installed"
+        if fetch_blasphemer && wad_present "blasphem.wad"; then
+            return 0
+        fi
+        manual_add "$wad" "Blasphemer download failed"
+        return 1
+    fi
+    if [[ ! -x "$GETWAD_BIN" ]]; then
+        info "❌ getwad is not installed (${GETWAD_BIN})"
+        manual_add "$wad" "getwad is not installed"
+        return 1
+    fi
+    info "⬇️  ${wad}"
+    if run_getwad_quiet "$wad" && wad_present "$wad"; then
+        info "  installed ${wad}"
         return 0
     fi
-    [[ -x "$GETWAD_BIN" ]] || die "getwad is not installed (${GETWAD_BIN}). Run: $0 update-getwad"
-    info "🔎 GetWAD ${wad}"
-    if "$GETWAD_BIN" -d "$WADDIR" "$wad"; then
-        [[ -e "${WADDIR}/${wad}" ]] || die "getwad returned success but ${wad} is not in ${WADDIR}"
-        return 0
-    fi
-    die "Could not find ${wad}. Put it in ${WADDIR} yourself."
+    info "❌ ${wad} was not found"
+    manual_add "$wad" "not found by getwad"
+    return 1
 }
 
 ensure_wads_for() {
     local name="$1"
-    local wad
-    local -a missing=() freedoom=()
+    local wad why=""
+    local -a needed=() freedoom=()
     validate_server_name "$name" || die "Refusing unsafe server name: ${name}"
     [[ -d "${CFGDIR}/${name}" ]] || die "Config not found: ${CFGDIR}/${name}"
     mkdir -p "$WADDIR"
+    MANUAL_WADS=()
+    MANUAL_WHY=()
     local list standin=""
     if ! list="$(wads_required_by "$name")"; then
         return 1
     fi
+    info "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
-        if [[ -e "${WADDIR}/${wad}" ]]; then
+        if wad_present "$wad"; then
+            info "  ${wad} already in ${WADDIR}"
             continue
         fi
+        why=""
         if standin="$(freedoom_standin "$wad")"; then
             info "ℹ️  ${wad} is not in ${WADDIR}; using ${standin} instead"
             wad="$standin"
-            [[ -e "${WADDIR}/${wad}" ]] && continue
+            if wad_present "$wad"; then
+                info "  ${wad} already in ${WADDIR}"
+                continue
+            fi
         elif [[ "${wad,,}" == "tnt.wad" || "${wad,,}" == "plutonia.wad" ]]; then
-            die "${wad} is not in ${WADDIR}. Final Doom has no free equivalent; copy the IWAD there yourself."
+            why="Final Doom has no free IWAD"
         elif [[ "${wad,,}" == "heretic.wad" || "${wad,,}" == "heretic1.wad" ]]; then
-            die "${wad} is not in ${WADDIR}. The free Heretic IWAD is blasphem.wad (Blasphemer). zserv will not accept it under the heretic.wad name, so put blasphem.wad in ${WADDIR} and set -iwad blasphem.wad."
+            why="use blasphem.wad and set -iwad blasphem.wad"
         elif [[ "${wad,,}" == "hexen.wad" || "${wad,,}" == "hexdd.wad" || "${wad,,}" == "strife.wad" || "${wad,,}" == "strife1.wad" || "${wad,,}" == "voices.wad" ]]; then
-            die "${wad} is not in ${WADDIR}. There is no finished free IWAD for this game; copy the commercial file there yourself."
+            why="no finished free IWAD"
         fi
-        missing+=("$wad")
+        if [[ -n "$why" ]]; then
+            info "❌ ${wad} is not in ${WADDIR}"
+            manual_add "$wad" "$why"
+            continue
+        fi
+        needed+=("$wad")
         if is_freedoom_name "$wad"; then
             freedoom+=("$wad")
         fi
     done <<<"$list"
 
-    if ((${#missing[@]} == 0)); then
-        info "✅ Wads for ${name} are already in ${WADDIR}"
-        return 0
+    if ((${#needed[@]} == 0)); then
+        print_wad_summary "$name"
+        return $?
     fi
+    # One zip covers every missing FreeDoom member. A failed member is recorded
+    # and the other names are still fetched afterwards.
     if ((${#freedoom[@]})); then
-        fetch_freedoom_members "${freedoom[@]}"
+        fetch_freedoom_members "${freedoom[@]}" || true
     fi
-    for wad in "${missing[@]}"; do
+    for wad in "${needed[@]}"; do
         is_freedoom_name "$wad" && continue
-        fetch_one_wad "$wad"
+        fetch_one_wad "$wad" || true
     done
-    info "✅ Wads for ${name} are ready"
+    print_wad_summary "$name"
 }
 
 installed_getwad_version() {
@@ -898,94 +1015,12 @@ update_getwad() {
 }
 
 # ---------------------------------------------------------------------------
-# Install
+# Self-update
+#
+# Installation lives in zserv_manager_install.sh. This file only replaces an
+# already installed copy, and only after GitHub says the release marked latest
+# is newer than MANAGER_VERSION. The download goes to a temp file first.
 # ---------------------------------------------------------------------------
-
-script_root() {
-    local path dir
-    path="$(self_path)"
-    # /dev/fd/N from `bash <(curl ...)` is not a directory we can enter, and it
-    # has no sibling templates. Treat it as "nothing local".
-    case "$path" in
-        /dev/fd/*|/proc/*/fd/*) printf '\n'; return 0 ;;
-    esac
-    dir="$(dirname "$path")"
-    ( cd "$dir" && pwd )
-}
-
-# One release asset. The caller decides where the saved file belongs.
-fetch_release_file() {
-    local name="$1" dest="$2" url
-    need_cmd curl
-    url="${RELEASE_BASE}/${name}"
-    info "⬇️  ${url}"
-    curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$dest" "$url" \
-        || die "Could not download ${name} from ${url}"
-    [[ -s "$dest" ]] || die "Downloaded ${name} is empty"
-}
-
-# Download every bundled file that is not beside the script.
-# Prints the directory that holds a complete set. A checkout prints its own
-# directory and downloads nothing. A pipe has nowhere to write beside itself,
-# so the downloads stay in a temp directory.
-stage_release_assets() {
-    local src_root="$1" name stage
-    local -a names=(template.cfg template.rsp bfg_training.wad sounds_.wad)
-    local -a missing=()
-    for name in "${names[@]}"; do
-        [[ -n "$src_root" && -f "${src_root}/${name}" ]] || missing+=("$name")
-    done
-    if ((${#missing[@]} == 0)); then
-        printf '%s\n' "$src_root"
-        return 0
-    fi
-    info "📦 Fetching release files missing next to this script"
-    stage="$(mktemp -d "${TMPDIR:-/tmp}/zserv-release.XXXXXX")"
-    for name in "${names[@]}"; do
-        if [[ -n "$src_root" && -f "${src_root}/${name}" ]]; then
-            cp -p -- "${src_root}/${name}" "${stage}/${name}"
-        else
-            fetch_release_file "$name" "${stage}/${name}" || { rm -rf -- "$stage"; return 1; }
-        fi
-    done
-    printf '%s\n' "$stage"
-}
-
-# A git checkout can compile. A curl install has no sources and must not try.
-build_getwad_from_tree() {
-    local root="$1" built
-    [[ -n "$root" && -f "${root}/getwad/Makefile" && -f "${root}/getwad/src/getwad.c" ]] || return 1
-    need_cmd make
-    need_cmd cc
-    info "🛠️  Building getwad from ${root}/getwad"
-    make -C "${root}/getwad" || die "getwad failed to build. Install a C compiler, make, libcurl, and the zlib headers (Debian: zlib1g-dev)."
-    built="${root}/getwad/getwad"
-    [[ -x "$built" && -s "$built" ]] || die "getwad build produced no binary"
-    install -m 755 "$built" "$GETWAD_BIN"
-    if [[ -f "${root}/getwad/VERSION" ]]; then
-        tr -d '[:space:]' <"${root}/getwad/VERSION" >"${BINDIR}/getwad.version"
-    fi
-    info "✅ getwad built from the checkout at ${GETWAD_BIN}"
-}
-
-# getwad is a release file too. update-getwad follows the release marked latest.
-install_getwad_from_release() {
-    local tmp ver
-    mkdir -p "$BINDIR"
-    tmp="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX")"
-    fetch_release_file "getwad" "$tmp" || { rm -f -- "$tmp"; return 1; }
-    install -m 755 "$tmp" "$GETWAD_BIN"
-    rm -f -- "$tmp"
-    # Same stamp update-getwad compares. Without it the next update refetches
-    # the binary it just installed.
-    ver="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
-    if fetch_release_file "getwad.version" "$ver"; then
-        tr -d '[:space:]' <"$ver" >"${BINDIR}/getwad.version"
-        printf '\n' >>"${BINDIR}/getwad.version"
-    fi
-    rm -f -- "$ver"
-    info "✅ getwad installed at ${GETWAD_BIN}"
-}
 
 manager_version_of() {
     local file="$1" found=""
@@ -1010,12 +1045,14 @@ latest_manager_tag() {
     printf '%s\n' "$tag"
 }
 
-# Replace the installed script when the latest release is a newer version.
+# Replace the installed script when the release marked latest is newer.
+# The version is checked against GitHub before anything is downloaded. The new
+# script lands in a temp file, is checked, and only then replaces ~/bin.
 # Servers are left running: the manager is not the process they execute.
 update_self() {
-    local target current="" tag="" remote="" tmp
+    local target current="" tag="" remote="" tmp got=""
     target="$(manager_path)"
-    [[ -f "$target" ]] || die "No installed script at ${target}. Run install first."
+    [[ -f "$target" ]] || die "No installed script at ${target}. Run the installer first."
     current="$(manager_version_of "$target" || true)"
     [[ -n "$current" ]] || die "Installed script has no MANAGER_VERSION"
     info "🔄 Looking up the latest manager release..."
@@ -1025,203 +1062,18 @@ update_self() {
         return 0
     fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
-    remote="${RAW_BASE}/${tag}/zserv_manager.sh"
-    info "⬇️  ${remote}"
+    remote="${LATEST_BASE}/${MANAGER_NAME}"
+    info "⬇️  ${remote} (${tag})"
     curl -fL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
         || { rm -f -- "$tmp"; die "Could not download ${remote}"; }
-    [[ "$(manager_version_of "$tmp" || true)" == "${tag#v}" ]] \
-        || { rm -f -- "$tmp"; die "Downloaded script is not version ${tag#v}"; }
+    got="$(manager_version_of "$tmp" || true)"
+    [[ "$got" == "${tag#v}" ]] \
+        || { rm -f -- "$tmp"; die "Downloaded script is ${got:-empty}, not ${tag#v}"; }
     bash -n "$tmp" || { rm -f -- "$tmp"; die "Downloaded script does not parse"; }
     cp -p -- "$target" "${target}.${current}"
     install -m 755 "$tmp" "$target"
     rm -f -- "$tmp"
     info "✅ zserv_manager.sh updated ${current} → ${tag#v} (previous copy kept as ${MANAGER_NAME}.${current})"
-}
-
-install_templates_and_wads() {
-    local src_root="$1" wad
-    [[ -n "$src_root" && -d "$src_root" ]] || die "No templates to install"
-
-    mkdir -p "${CFGDIR}/example" "$WADDIR"
-    if [[ ! -e "${CFGDIR}/example/example.cfg" ]]; then
-        cp -p -- "${src_root}/template.cfg" "${CFGDIR}/example/example.cfg"
-        info "  example config: ${CFGDIR}/example/example.cfg"
-    fi
-    if [[ ! -e "${CFGDIR}/example/example.rsp" ]]; then
-        cp -p -- "${src_root}/template.rsp" "${CFGDIR}/example/example.rsp"
-        info "  example response file: ${CFGDIR}/example/example.rsp"
-    fi
-    # Keep the example from auto-starting until doom2.wad is in place and the
-    # operator removes this marker.
-    if [[ ! -e "${CFGDIR}/example/nostart" && ! -e "${CFGDIR}/example/.example-reviewed" ]]; then
-        : >"${CFGDIR}/example/nostart"
-    fi
-
-    for wad in bfg_training.wad sounds_.wad; do
-        if [[ -f "${src_root}/${wad}" ]]; then
-            cp -p -- "${src_root}/${wad}" "${WADDIR}/${wad}"
-        fi
-    done
-}
-
-cron_block() {
-    local target="$1"
-    local cron_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    cat <<EOF
-${CRON_MARK_BEGIN}
-PATH=${cron_path}
-HOME=${HOME}
-@reboot ${target} start-all
-*/10 * * * * ${target} start-all >> ${LOGDIR}/watchdog.log 2>&1
-0 0 * * 3 ${target} update >> ${LOGDIR}/update.log 2>&1
-0 1 * * 3 ${target} rotate >> ${LOGDIR}/rotate.log 2>&1
-${CRON_MARK_END}
-EOF
-}
-
-# Replace only the marked block. A missing crontab is not an error.
-install_crontab() {
-    local target="$1"
-    local current="" filtered tmp
-    need_cmd crontab
-
-    current="$(crontab -l 2>/dev/null || true)"
-
-    filtered="$(printf '%s\n' "$current" | awk -v begin="$CRON_MARK_BEGIN" -v end="$CRON_MARK_END" '
-        $0 == begin { skip = 1; next }
-        $0 == end { skip = 0; next }
-        skip != 1 { print }
-    ')"
-
-    tmp="$(mktemp)"
-    {
-        if [[ -n "${filtered//[[:space:]]/}" ]]; then
-            printf '%s\n' "$filtered" | sed '/^[[:space:]]*$/d'
-            printf '\n'
-        fi
-        cron_block "$target"
-        printf '\n'
-    } >"$tmp"
-
-    if crontab "$tmp"; then
-        rm -f -- "$tmp"
-        info "✅ Crontab entries installed"
-    else
-        rm -f -- "$tmp"
-        echo "❌ crontab rejected the new table." >&2
-        return 1
-    fi
-}
-
-ensure_user_path() {
-    local profile="${HOME}/.profile"
-    local marker="# zserv-hosting: user bin on PATH"
-    [[ -d "$USERBIN" ]] || return 0
-    if [[ -f "$profile" ]] && grep -Fq "$marker" "$profile"; then
-        return 0
-    fi
-    cat >>"$profile" <<EOF
-
-${marker}
-case ":\${PATH}:" in
-    *":\${HOME}/bin:"*) ;;
-    *) PATH="\${HOME}/bin:\${PATH}" ;;
-esac
-export PATH
-EOF
-    info "ℹ️  Added ~/bin to PATH in ${profile} (open a new login shell to use it)"
-}
-
-perform_self_install() {
-    local force="${1:-}"
-    local target self src_root dep
-    target="$(manager_path)"
-    self="$(self_path)"
-    src_root="$(script_root)"
-    # bash <(curl ...) points $0 at /dev/fd/N. That descriptor is not a file
-    # install(1) can read. Keep a real copy and install that.
-    if [[ ! -f "$self" || "$self" == /dev/fd/* || "$self" == /proc/*/fd/* ]]; then
-        local kept
-        kept="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
-        cat "$0" >"$kept" || { rm -f -- "$kept"; die "Could not read the running script"; }
-        [[ -s "$kept" ]] || { rm -f -- "$kept"; die "The running script was empty"; }
-        self="$kept"
-        src_root=""
-    fi
-
-    if [[ "$self" == "$target" && "$force" != "--force" ]]; then
-        die "Refusing to reinstall from ${target}. Download a fresh copy, or rerun that copy with install --force."
-    fi
-
-    for dep in curl tar strings crontab install mkdir cp chmod; do
-        need_cmd "$dep"
-    done
-
-    if [[ -f "$target" && "$self" != "$target" && "$force" != "--force" ]]; then
-        if cmp -s "$self" "$target"; then
-            info "✅ ${target} is already the same version"
-        else
-            die "A different script is already at ${target}. Re-run with: install --force"
-        fi
-    fi
-
-    mkdir -p "$USERBIN" "$BINDIR" "$CFGDIR" "$WADDIR" "$LOGDIR" "$RUNDIR"
-    if [[ "$self" != "$target" ]]; then
-        install -m 755 "$self" "$target"
-        info "✅ Script installed at ${target}"
-    elif [[ "$force" == "--force" ]]; then
-        info "✅ Reinstalling in place at ${target}"
-    fi
-
-    # The script is in place. Anything not beside it comes from the release,
-    # one file at a time, and is then copied into cfg/ and wads/.
-    local stage=""
-    stage="$(stage_release_assets "$src_root")"
-
-    info "🛠️  Installing templates and bundled WADs..."
-    install_templates_and_wads "$stage"
-    if [[ "$stage" != "$src_root" ]]; then
-        rm -rf -- "$stage"
-    fi
-    ensure_user_path
-
-    info "🛠️  Installing crontab entries..."
-    install_crontab "$target"
-
-    if [[ ! -x "$ZSERV_BIN" ]]; then
-        update_zserv
-    else
-        info "✅ zserv binary already present — skipping download (use 'update-zserv' to refresh it)"
-    fi
-
-    printf '%s\n' "$MANAGER_VERSION" >"${BINDIR}/manager.version"
-
-    if [[ ! -x "$GETWAD_BIN" || "$force" == "--force" ]]; then
-        if [[ -n "$src_root" && -f "${src_root}/getwad/Makefile" ]]; then
-            build_getwad_from_tree "$src_root"
-        elif [[ -n "$src_root" && -f "${src_root}/getwad" && ! -d "${src_root}/getwad" ]]; then
-            install -m 755 "${src_root}/getwad" "$GETWAD_BIN"
-            info "✅ getwad installed from ${src_root}/getwad"
-        else
-            # No sources here. Download the binary. Never fall back to a build.
-            install_getwad_from_release
-        fi
-    else
-        info "✅ getwad already present (use 'update-getwad' to check for a newer release)"
-    fi
-
-    cat <<EOF
-
-Install finished.
-  manager:   ${target}
-  data:      ${INSTALL_DIR}
-  example:   ${CFGDIR}/example/   (auto-start is off until you remove nostart)
-  iwad:      freedoom2.wad is fetched into ${WADDIR}/ when the example is started
-
-Next:
-  ${target} status
-  ${target} help
-EOF
 }
 
 # ---------------------------------------------------------------------------
@@ -1234,18 +1086,22 @@ print_help() {
     cat <<EOF
 Usage: ${MANAGER_NAME} <command> [options]
 
+This script does not install itself. First install is:
+  curl -fsSL ${LATEST_BASE}/${INSTALLER_NAME} | bash
+From a checkout, the installer sits next to this file:
+  ./${INSTALLER_NAME}
+
 Commands:
-  install [--force]   Copy this script to ~/bin, install cron, templates, zserv, and getwad
   start-all           Start every enabled server that is not already running
   stop-all            Stop every running server session
   restart             Stop running servers, then start the enabled ones
   status              Show each server directory and its session state
   update              Update the manager, zserv, and getwad
-  update-self         Replace this script when a newer v* release exists
+  update-self         Ask GitHub if the release marked latest is newer, then replace this script via a temp file
   update-zserv        Download the latest linux26 zserv and replace it if newer
   update-getwad       Download a newer getwad release from GitHub when one exists
-  getwads --all        Download missing wads for every server directory
-  getwads <name>       Download missing wads for one server, then return
+  getwads --all       Download missing wads for every server. Skip files already present. One failure does not stop the rest. Prints what to copy by hand
+  getwads <name>      Same, for one server, then return
   rotate              Copytruncate logs, gzip the copies, drop archives older than 30 days
   help                Show this message
 
@@ -1262,18 +1118,17 @@ Environment (all optional):
   ZSERV_BIN       zserv binary (default: ${ZSERV_BIN})
   GETWAD_BIN      getwad binary (default: ${GETWAD_BIN})
   GETWAD_REPO     GitHub repo of the v* releases (default: ${GETWAD_REPO})
-  RELEASE_TAG     Tag whose assets install downloads (default: v${MANAGER_VERSION})
 
-Cron, installed for the current user:
+Cron, written by ${INSTALLER_NAME} for the current user:
   @reboot          start-all
   every 10 minutes start-all          (watchdog)
   Wednesday 00:00  update
   Wednesday 01:00  rotate
 
 Examples:
-  ./${MANAGER_NAME} install
   ${hint} status
   ${hint} update
+  ${hint} update-self
 EOF
 }
 
@@ -1281,18 +1136,12 @@ main() {
     local cmd="${1:-help}"
     case "$cmd" in
         help|--help|-h) print_help; return 0 ;;
+        install)
+            die "Install lives in ${INSTALLER_NAME}, not here. Run: curl -fsSL ${LATEST_BASE}/${INSTALLER_NAME} | bash"
+            ;;
     esac
     require_system
     case "$cmd" in
-        install)
-            local force=""
-            if [[ "${2:-}" == "--force" ]]; then
-                force="--force"
-            elif [[ -n "${2:-}" ]]; then
-                die "Unknown option: $2 (expected --force)"
-            fi
-            perform_self_install "$force"
-            ;;
         start-all) start_missing_servers ;;
         stop-all)  stop_all_servers ;;
         restart)
