@@ -55,17 +55,15 @@ A checkout has `getwad/Makefile` and the sources, so this install compiles `getw
 From the release, without cloning:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/drkop/zserv-hosting/latest/zserv_manager.sh \
+curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager.sh \
   | { f=$(mktemp); cat >"$f"; bash "$f" install; s=$?; rm -f "$f"; exit "$s"; }
 ```
 
-The same thing, where process substitution is available:
+`releases/latest/download/` is how a user always gets the current script. GitHub redirects that URL to the release marked `latest`, so the command does not name a version. The file has to land on disk before bash runs it. `bash <(curl ...)` and plain `bash -s` do not: bash reads the script from a pipe, and by the time `install` copies `$0` that pipe is already consumed, so `~/bin/zserv_manager.sh` would be empty.
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/drkop/zserv-hosting/latest/zserv_manager.sh) install
-```
+The two paths are not the same word. `releases/download/latest/<file>` (latest in the tag position) is a 404, and so is `raw.githubusercontent.com/.../latest/`. Only `releases/latest/download/<file>` follows the flag.
 
-Plain `bash -s` is not enough. It reads the whole script before running it, so the pipe is already empty and there is no file to copy into `~/bin`. `latest` is the newest `v*` tag, not a commit. Either command installs that script at `~/bin/zserv_manager.sh` first. Templates, `bfg_training.wad`, `sounds_.wad`, and `getwad` are not in the pipe, so each missing one is downloaded on its own from the `latest` GitHub release and put where a normal install puts it: the example config under `cfg/example/`, the wads under `wads/`, and `getwad` under `bin/`.
+What that script downloads next is pinned, not floating. `RELEASE_TAG` defaults to `v` plus `MANAGER_VERSION` inside the file just fetched, and templates, `bfg_training.wad`, `sounds_.wad`, and `getwad` come from `releases/download/vX.Y.Z/`. A script from the 1.0.0 release therefore installs the 1.0.0 files even after a newer release has taken the `latest` mark. `update-self` is what replaces the script.
 
 This path never compiles. There is no checkout and no compiler step to fall back to. If a release file cannot be downloaded, `install` stops.
 
@@ -97,7 +95,7 @@ zserv_manager.sh <command>
 | `update` | Update the manager, `zserv`, and `getwad`. One failure does not skip the others |
 | `update-self` | Replace `~/bin/zserv_manager.sh` when the latest `v*` release is newer. The previous script is kept beside it |
 | `update-zserv` | Download the latest linux26 build and replace `zserv` when its embedded version differs |
-| `update-getwad` | Download `getwad` from the `latest` release when its `getwad.version` is newer than the installed one |
+| `update-getwad` | Download `getwad` from the release marked `latest` when its `getwad.version` is newer than the installed one |
 | `getwads <name>` | Download missing wads for one server |
 | `getwads --all` | Download missing wads for every server directory. One failure does not skip the rest |
 | `rotate` | Copytruncate logs, gzip the copies, delete archives older than 30 days |
@@ -187,7 +185,7 @@ Names come from `-iwad`, `-file` and `optional_wads`. A file already present is 
 
 `doom.wad`, `doom2.wad`, `tnt.wad` and `plutonia.wad` are commercial id Software data. This tree never downloads them. `auto_altwads 1` (the zserv default) lets a FreeDoom client join a server that loaded the commercial IWAD, but the server itself still needs a wad on disk. The example therefore loads FreeDoom.
 
-GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.1: lowercase installed filenames, and the search list stored in `~/.getwad.ini` instead of `/usr/local/etc`). A checkout compiles it during `install`. A curl install does not: it downloads the binary from the `latest` release, and stops if that file is missing. `update-getwad` also only downloads; it never compiles. The binary it downloads is the one built by the `vX.Y.Z` release. There is no separate workflow for a `getwad-v*` tag. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
+GetWAD 2.9 by Hippocrates Sendoukas is patched locally and versioned in `getwad/VERSION` (currently 2.9.1: lowercase installed filenames, and the search list stored in `~/.getwad.ini` instead of `/usr/local/etc`). A checkout compiles it during `install`. A curl install does not: it downloads the binary published with this script's own `vX.Y.Z` tag, and stops if that file is missing. `update-getwad` also only downloads; it never compiles. It asks the releases API which release is marked `latest`, then downloads that tag's `getwad` when `getwad.version` is newer. There is no separate workflow for a `getwad-v*` tag. The installed version is remembered in `bin/getwad.version`. Its license is `getwad/COPYING` and is not the MIT license of this repository.
 
 Server cvars, the command line and the upstream `zserv.cfg` notes are in [docs/server-reference.md](docs/server-reference.md).
 
@@ -233,7 +231,7 @@ Each launcher is `cfg/<name>/launcher.sh`. It is rewritten when that server star
 | `MAXCRASH` | `10` | Restarts inside one launcher process |
 | `RESTART_DELAY` | `10` | Seconds between those restarts |
 | `ZSERV_DOWNLOADS_URL` | ZDaemon downloads page | Used by `update-zserv` |
-| `RELEASE_TAG` | `latest` | Release assets for templates, wads, and `getwad`. Set `v1.2.3` to pin one |
+| `RELEASE_TAG` | `v` + `MANAGER_VERSION` | Tag whose templates, wads, and `getwad` `install` downloads. The install command itself uses `releases/latest/download/` so it tracks the newest script. Set `vX.Y.Z` to pin the other files |
 | `GETWAD_REPO` | `drkop/zserv-hosting` | GitHub repo of the `v*` releases |
 
 ## Cutting a release
@@ -251,13 +249,15 @@ git push origin HEAD
 git push origin v1.0.0
 ```
 
-Pushing that tag runs `.github/workflows/release.yml`. The job checks the tag against both version strings, builds `getwad`, and publishes one GitHub release. The release is marked `latest`. Its assets are the separate files `install` downloads (`template.cfg`, `template.rsp`, `bfg_training.wad`, `sounds_.wad`, `getwad`), plus `zserv-hosting-vX.Y.Z.tar.gz` and `SHA256SUMS` for a manual download.
+Pushing that tag runs `.github/workflows/release.yml`. The job checks the tag against `MANAGER_VERSION`, builds `getwad`, and publishes one GitHub release. The release is marked `latest`. That mark is what `releases/latest/download/<file>` and the releases API follow. `update-self` reads the tag name from the API. A direct asset URL stays `releases/download/vX.Y.Z/<file>`: putting the word `latest` in the tag position returns 404.
 
-`curl .../zserv-hosting/latest/zserv_manager.sh` then returns the script from that tag. `releases/download/latest/` returns the assets from the same release. An older tag stays downloadable, but it stops being `latest` as soon as a newer `v*` tag is published.
+The published files are `zserv_manager.sh` (so the `latest` install URL has something to redirect to), `template.cfg`, `template.rsp`, `bfg_training.wad`, `sounds_.wad`, `getwad`, `getwad.version`, plus `zserv-hosting-vX.Y.Z.tar.gz` and `SHA256SUMS` for a manual download.
+
+The script then downloads `releases/download/vX.Y.Z/`, because `RELEASE_TAG` defaults to `v` plus the `MANAGER_VERSION` compiled into it. An older tag stays downloadable. It stops being the one the install URL and `update-self` offer as soon as a newer `v*` release is marked `latest`.
 
 Do not tag `getwad-v*`. Nothing listens for it. The release workflow listens for the glob `v[0-9]*.[0-9]*.[0-9]*`, which is `v1.2.3` and not `getwad-v2.9.1`. A GetWAD-style tag publishes nothing and cannot take the `latest` mark. The `getwad` binary is built as part of the `vX.Y.Z` release.
 
-To publish `1.0.1` later, change both version strings, commit, tag `v1.0.1`, and push the tag the same way. Installed copies pick it up with `update` or `update-self`.
+To publish `1.0.1` later, change `MANAGER_VERSION`, commit, tag `v1.0.1`, and push the tag the same way. The new release takes the `latest` mark, so the install command starts returning that script. Installed copies pick it up with `update` or `update-self`.
 
 ## License
 

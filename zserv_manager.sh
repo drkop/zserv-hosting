@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.0"
+MANAGER_VERSION="1.0.1"
 #
 # ZDaemon unified server manager and watchdog.
 # Installs itself, keeps servers running, updates zserv, and rotates logs.
@@ -43,9 +43,11 @@ ZSERV_DOWNLOADS_URL="${ZSERV_DOWNLOADS_URL:-https://www.zdaemon.org/?CMD=downloa
 # GitHub repo that publishes the v* release. getwad is one file of that release.
 GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
 GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
-# Release assets are addressed by tag. "latest" follows the newest v* release.
-# A pinned tag (v1.2.3) is only used when RELEASE_TAG is set in the environment.
-RELEASE_TAG="${RELEASE_TAG:-latest}"
+# Release assets are addressed by a real tag (v1.2.3). GitHub's "latest" is only
+# a flag on the newest v* release: /releases/latest and the API follow it, but
+# /releases/download/latest/<file> is a 404. The tag baked into this script is
+# the one its own files were published under. RELEASE_TAG overrides that.
+RELEASE_TAG="${RELEASE_TAG:-v${MANAGER_VERSION}}"
 RELEASE_BASE="${RELEASE_BASE:-https://github.com/${GETWAD_REPO}/releases/download/${RELEASE_TAG}}"
 RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/${GETWAD_REPO}}"
 # FreeDoom is the free stand-in for commercial id Software IWADs.
@@ -829,20 +831,34 @@ installed_getwad_version() {
     tr -d '[:space:]' <"$stamp"
 }
 
-# Version stamped into the latest v* release as getwad.version.
+# getwad.version from the release GitHub currently marks latest.
+# Prints "<tag> <version>". The tag is a real v* name, never the word latest:
+# download URLs do not expand that alias. The version file is fetched by that
+# tag, so the JSON field order does not matter.
 latest_getwad_release() {
-    local page ver
+    local page tag ver url
     need_cmd curl
     page="$(mktemp)"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
-        -o "$page" "${RELEASE_BASE}/getwad.version"; then
+        -H "Accept: application/vnd.github+json" \
+        -o "$page" "${GETWAD_API}/latest"; then
+        rm -f -- "$page"
+        return 1
+    fi
+    tag="$(grep -m1 -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' "$page" \
+        | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+    rm -f -- "$page"
+    [[ "$tag" =~ ^v[0-9]+([.][0-9]+)*$ ]] || return 1
+    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.version"
+    page="$(mktemp)"
+    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$page" "$url"; then
         rm -f -- "$page"
         return 1
     fi
     ver="$(tr -d '[:space:]' <"$page")"
     rm -f -- "$page"
     [[ "$ver" =~ ^[0-9]+([.][0-9]+)*$ ]] || return 1
-    printf '%s\n' "$ver"
+    printf '%s %s\n' "$tag" "$ver"
 }
 
 version_gt() {
@@ -852,12 +868,14 @@ version_gt() {
 }
 
 update_getwad() {
-    local current="" latest tmp archive url
+    local current="" tag="" latest="" pair tmp url
     mkdir -p "$BINDIR"
     need_cmd curl
     current="$(installed_getwad_version || true)"
     info "🔄 Looking up the latest getwad release..."
-    latest="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}"
+    pair="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}"
+    tag="${pair%% *}"
+    latest="${pair#* }"
     if [[ -n "$current" && -x "$GETWAD_BIN" ]] && ! version_gt "$latest" "$current"; then
         info "✅ getwad is already up to date (${current})"
         return 0
@@ -865,8 +883,8 @@ update_getwad() {
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad-release.XXXXXX")"
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
-    url="${RELEASE_BASE}/getwad"
-    info "⬇️  getwad ${latest}"
+    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
+    info "⬇️  getwad ${latest} (${tag})"
     curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
@@ -950,14 +968,22 @@ build_getwad_from_tree() {
     info "✅ getwad built from the checkout at ${GETWAD_BIN}"
 }
 
-# getwad is a release file too. update-getwad still tracks its own tag.
+# getwad is a release file too. update-getwad follows the release marked latest.
 install_getwad_from_release() {
-    local tmp
+    local tmp ver
     mkdir -p "$BINDIR"
     tmp="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX")"
     fetch_release_file "getwad" "$tmp" || { rm -f -- "$tmp"; return 1; }
     install -m 755 "$tmp" "$GETWAD_BIN"
     rm -f -- "$tmp"
+    # Same stamp update-getwad compares. Without it the next update refetches
+    # the binary it just installed.
+    ver="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
+    if fetch_release_file "getwad.version" "$ver"; then
+        tr -d '[:space:]' <"$ver" >"${BINDIR}/getwad.version"
+        printf '\n' >>"${BINDIR}/getwad.version"
+    fi
+    rm -f -- "$ver"
     info "✅ getwad installed at ${GETWAD_BIN}"
 }
 
@@ -1235,7 +1261,8 @@ Environment (all optional):
   SESSION_TYPE    Force 'tmux' or 'screen' (default: tmux if present, else screen)
   ZSERV_BIN       zserv binary (default: ${ZSERV_BIN})
   GETWAD_BIN      getwad binary (default: ${GETWAD_BIN})
-  GETWAD_REPO     GitHub repo that publishes getwad (default: ${GETWAD_REPO})
+  GETWAD_REPO     GitHub repo of the v* releases (default: ${GETWAD_REPO})
+  RELEASE_TAG     Tag whose assets install downloads (default: v${MANAGER_VERSION})
 
 Cron, installed for the current user:
   @reboot          start-all

@@ -102,4 +102,4 @@ The manager calls it only for non-commercial names. A name in the commercial tab
 Where the `getwad` binary itself comes from depends on how the manager was installed:
 
 - `./zserv_manager.sh install` inside a checkout runs `make -C getwad`. That needs `cc`, `make`, `libcurl` and the zlib headers (`zlib1g-dev` on Debian). It does not download a binary, and it does not fall back to a download if the build fails.
-- `bash <(curl ...)` and the `mktemp` pipe have no sources. They download `getwad` from the `latest` GitHub release and stop if it is missing. They never compile.
+- The curl install has no sources. `releases/latest/download/zserv_manager.sh` redirects to the release marked `latest`; the script is saved to a file and run from that file. It then downloads `getwad` from `releases/download/v<MANAGER_VERSION>/` and stops if it is missing. It never compiles. `releases/download/latest/` (the word in the tag position) is a 404 and is not used.
