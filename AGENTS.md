@@ -21,3 +21,25 @@ real crontab.
 
 If the container is not running, start the existing one. Do not invent a
 second sandbox while `zserv-deb13` is available.
+
+## Docs describe the current behavior
+
+README and the docs are instructions for someone using the project as it is
+now. They are not a changelog and not a record of how the code got here.
+
+Write what the reader does and what happens. Leave out what the software no
+longer does, what it never did, and what an earlier version used to do.
+"It does not write crash.log", "it never compiles", "it no longer uses a
+symlink" are history. If a behavior was removed, that belongs in the commit
+message or a changelog, not in the guide.
+
+Say a limitation only when the reader would otherwise do the wrong thing:
+"give each server its own port", "point -iwad at blasphem.wad". Phrase it as
+the action, not as a defense of the implementation.
+
+Prefer one place for each fact. A command list, a layout tree, or a table
+already said it; a following paragraph should not say it again, and should
+not say the inverse. Use the reader's own actions ("you", "your file")
+instead of the implementation's refusals ("the manager will not", "this tree
+never"). Internal reasons, inode details, and rejected alternatives stay in
+the code comments.
