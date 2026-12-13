@@ -117,7 +117,7 @@ zserv_manager.sh help
 │   ├── launcher.sh       rewritten on each start
 │   ├── nostart           this file means "skip this server"
 │   ├── stopped           written by stop, cleared by start of this server
-│   └── log/crash.log
+│   └── log/crash.log     one line when this server starts
 ├── wads/                 bfg_training.wad, sounds_.wad, and your IWADs
 ├── logs/                 daemon.log, update.log, rotate.log
 └── run/                  manager.sock, manager.pid, daemon.lock
@@ -158,7 +158,7 @@ rm ~/zserv-hosting/cfg/example/nostart
 ~/bin/zserv_manager.sh start example
 ```
 
-`start` fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays. The daemon sees the dead pane and opens a fresh one. `crash.log` records the start. A change to `<name>.cfg` or `<name>.rsp` restarts that server once the file has sat still for a few seconds.
+`start` fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays. The daemon sees the dead pane and opens a fresh one. A change to `<name>.cfg` or `<name>.rsp` restarts that server once the file has sat still for a few seconds.
 
 ## Wads
 
@@ -204,7 +204,18 @@ HOME=/home/you
 
 `PATH` and `HOME` sit inside the block so cron can find `tmux` and your home directory. `@reboot` runs when the cron daemon starts at boot, for this user. The ten-minute line starts the manager daemon when it is not already running. `crontab -l` shows the block. Running the installer again rewrites the block and leaves the rest of your crontab alone. A block left by an older install is replaced by this one.
 
-`rotate` copies each log that has something in it, empties the original so a running server keeps writing to the same file, gzips the copy, and deletes archives older than 30 days.
+## Logs
+
+Each line starts with `[YYYY-MM-DD HH:MM:SS]`. A check that changed nothing writes nothing. `LOG_DEBUG=1` records those checks too.
+
+| File | What lands there |
+| --- | --- |
+| `logs/daemon.log` | the daemon started or stopped; a server started, stopped, or restarted because its config changed; a start that keeps failing |
+| `logs/update.log` | the Wednesday `update` replaced the manager, `zserv`, or `getwad` |
+| `logs/rotate.log` | the Wednesday `rotate` gzipped a log |
+| `cfg/<name>/log/crash.log` | that server's session started |
+
+`zserv` writes its own logs (`-log`, `-clog`, `-flog`, `-wlog`) in the server directory. `rotate` copies each log that has something in it, empties the original so a running server keeps writing to the same file, gzips the copy, and deletes archives older than 30 days. A Wednesday with nothing to gzip leaves `rotate.log` untouched.
 
 ## Environment
 
@@ -220,6 +231,7 @@ HOME=/home/you
 | `RESTART_DELAY` | `10` seconds of backoff per failure after that |
 | `DAEMON_INTERVAL` | `5` seconds between config checks |
 | `CONFIG_SETTLE` | `3` seconds a config edit must sit still |
+| `LOG_DEBUG` | unset. Set to `1` to also log checks that changed nothing |
 | `GETWAD_REPO` | `drkop/zserv-hosting` |
 | `ZSERV_DOWNLOADS_URL` | the ZDaemon downloads page |
 

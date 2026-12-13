@@ -43,6 +43,9 @@ DAEMON_INTERVAL="${DAEMON_INTERVAL:-5}"
 # A config edit is applied after it has been quiet this long, so a
 # half-written cfg is not what zserv starts on.
 CONFIG_SETTLE="${CONFIG_SETTLE:-3}"
+# 1 also records checks that changed nothing (already current, already
+# running). Cron and the daemon stay quiet unless this is set.
+LOG_DEBUG="${LOG_DEBUG:-0}"
 USERBIN="${USERBIN:-${HOME}/bin}"
 MANAGER_NAME="zserv_manager.sh"
 INSTALLER_NAME="zserv_manager_install.sh"
@@ -72,12 +75,23 @@ SESSION_TYPE="${SESSION_TYPE:-}"
 # ---------------------------------------------------------------------------
 
 die() {
-    echo "❌ $*" >&2
+    log "❌ $*"
     exit 1
 }
 
+# One clock for every line. The same line is what cron appends. debug is the
+# "nothing changed" chatter, off unless LOG_DEBUG=1.
+log() {
+    printf '[%s] %s\n' "$(date '+%F %T')" "$*" >&2
+}
+
 info() {
-    echo "$*" >&2
+    log "$@"
+}
+
+debug() {
+    [[ "${LOG_DEBUG:-0}" == "1" ]] || return 0
+    log "$@"
 }
 
 need_cmd() {
@@ -269,9 +283,9 @@ require_system() {
     ((${#missing[@]} == 0)) && return 0
 
     [[ -r /etc/os-release ]] && id="$(. /etc/os-release && printf '%s' "${ID:-unknown}")"
-    echo "❌ This system is not ready to run zserv-hosting." >&2
-    echo "   Missing: ${missing[*]}" >&2
-    echo >&2
+    log "❌ This system is not ready to run zserv-hosting."
+    log "   Missing: ${missing[*]}"
+    log ""
     print_install_hints "$id"
     exit 1
 }
@@ -323,9 +337,9 @@ session_exists() {
             tmux has-session -t "=$name" 2>/dev/null
             ;;
         screen)
-            # Match the session name exactly, not as a substring.
-            # A Dead screen session still occupies the name.
-            screen -ls 2>/dev/null | grep -Eq "(^|[[:space:]])${name}[[:space:]]"
+            # screen -ls prints "<pid>.<name>" and then a tab. Match the name
+            # exactly, so "ffa" is not "ffa2". A Dead session still occupies it.
+            screen -ls 2>/dev/null | grep -Eq "[.]${name}([^[:alnum:]._-]|$)"
             ;;
     esac
 }
@@ -343,7 +357,7 @@ server_process_alive() {
         screen)
             session_exists "$name" || return 1
             # screen -ls prints "<pid>.<name>". A zombie window has no zserv child.
-            pid="$(screen -ls 2>/dev/null | grep -E "(^|[[:space:]])${name}[[:space:]]" | head -n 1 | sed -n 's/^[[:space:]]*\([0-9][0-9]*\)\..*/\1/p' || true)"
+            pid="$(screen -ls 2>/dev/null | grep -E "[.]${name}([^[:alnum:]._-]|$)" | head -n 1 | sed -n 's/^[[:space:]]*\([0-9][0-9]*\)\..*/\1/p' || true)"
             [[ "$pid" =~ ^[0-9]+$ ]] || return 1
             cmd="$(ps -o comm= --ppid "$pid" 2>/dev/null | head -n 1 || true)"
             [[ "$cmd" == "zserv" || "$cmd" == "launcher.sh" ]]
@@ -402,14 +416,15 @@ ulimit -c 0
 
 # -iwad, -file and optional_wads are already in waddir. The manager
 # refused this session otherwise. getwads here only refreshes the summary.
-echo "[\$(date '+%F %T')] Ensuring wads for \$name"
+# Its own lines already carry the time. A quiet getwads adds nothing here.
 "\$manager" getwads "\$name" || true
 
 # exec, not a child. The i386 zserv console attaches to the pty only when
 # zserv itself is the tmux/screen process. A shell that waits on it keeps the
 # pane and the console never shows. A crash ends the process; the daemon
-# opens a new session. That is the restart.
-echo "[\$(date '+%F %T')] Starting \$name" | tee -a "\$crashlog"
+# opens a new session. That is the restart. One line, in crash.log only:
+# the daemon log already recorded the start.
+printf '[%s] starting\n' "\$(date '+%F %T')" >>"\$crashlog"
 exec "\$zserv" -waddir "\$waddir" @"\$rspfile"
 EOF
     chmod 700 "$launcher"
@@ -458,29 +473,29 @@ require_server_port() {
     if ! port_is_free "$port"; then
         die "TCP or UDP port ${port} is already in use. ${name} was not started."
     fi
-    info "✅ Port ${port} is free for ${name}"
+    debug "✅ Port ${port} is free for ${name}"
 }
 
 run_server() {
     local name="$1"
     local launcher
 
-    validate_server_name "$name" || { echo "❌ Refusing unsafe server name: ${name}" >&2; return 1; }
-    server_enabled "$name" || { echo "❌ Server '${name}' is missing files or has nostart" >&2; return 1; }
+    validate_server_name "$name" || { log "❌ Refusing unsafe server name: ${name}"; return 1; }
+    server_enabled "$name" || { log "❌ Server '${name}' is missing files or has nostart"; return 1; }
     [[ -x "$ZSERV_BIN" ]] || die "zserv binary is not executable: ${ZSERV_BIN}"
     # Every name the config asks for has to be on disk before the session
     # exists. optional_wads is optional for a client, not for this server:
     # it was listed because the server is going to use it.
     ensure_wads_for "$name" || true
     if ! required_wads_ready "$name"; then
-        echo "❌ ${name} was not started. -iwad, -file and optional_wads are not all in ${WADDIR}." >&2
+        log "❌ ${name} was not started. -iwad, -file and optional_wads are not all in ${WADDIR}."
         return 1
     fi
     require_server_port "$name"
 
     mkdir -p "${CFGDIR}/${name}/log"
     launcher="$(write_launcher "$name")"
-    info "🚀 Launching '${name}' using ${SESSION_TYPE}"
+    daemon_log "started ${name}"
 
     case "$SESSION_TYPE" in
         tmux)
@@ -515,7 +530,7 @@ resolve_server_selector() {
     local selector="${1:-}"
     local name found=0
     if [[ -z "$selector" ]]; then
-        echo "❌ Name the server, or pass --all. Run: $0 help" >&2
+        log "❌ Name the server, or pass --all. Run: $0 help"
         return 1
     fi
     if [[ "$selector" == "--all" ]]; then
@@ -523,14 +538,14 @@ resolve_server_selector() {
         return 0
     fi
     if ! validate_server_name "$selector"; then
-        echo "❌ Refusing unsafe server name: ${selector}" >&2
+        log "❌ Refusing unsafe server name: ${selector}"
         return 1
     fi
     while IFS= read -r name; do
         [[ "$name" == "$selector" ]] && found=1
     done < <(list_server_names)
     if (( ! found )); then
-        echo "❌ No server directory: ${CFGDIR}/${selector}" >&2
+        log "❌ No server directory: ${CFGDIR}/${selector}"
         return 1
     fi
     printf '%s\n' "$selector"
@@ -545,7 +560,7 @@ start_missing_servers() {
     local list name started=0 failed=0
     list="$(resolve_server_selector "$only")" || return 1
     with_lock
-    info "🔍 Checking servers to start..."
+    debug "🔍 Checking servers to start..."
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         if ! server_enabled "$name"; then
@@ -555,7 +570,7 @@ start_missing_servers() {
             continue
         fi
         if session_running "$name"; then
-            info "⏩ ${name} is already running (${SESSION_TYPE})"
+            debug "⏩ ${name} is already running (${SESSION_TYPE})"
             continue
         fi
         if run_server "$name"; then
@@ -564,7 +579,11 @@ start_missing_servers() {
             failed=$((failed + 1))
         fi
     done <<<"$list"
-    info "✅ Start pass finished (${started} launched)"
+    if (( started > 0 || failed > 0 )); then
+        info "✅ Start pass finished (${started} launched)"
+    else
+        debug "✅ Start pass finished (${started} launched)"
+    fi
     (( failed == 0 ))
 }
 
@@ -583,16 +602,11 @@ zserv_binary_busy() {
 stop_servers() {
     local only="${1:-}"
     if ! detect_session_type; then
-        info "ℹ️  No tmux or screen; skipping session stop"
+        debug "ℹ️  No tmux or screen; skipping session stop"
         return 0
     fi
-    [[ -d "$CFGDIR" ]] || { info "ℹ️  No config directory, nothing to stop"; return 0; }
-    if [[ -z "$only" || "$only" == "--all" ]]; then
-        info "🛑 Stopping running servers..."
-    else
-        info "🛑 Stopping ${only}..."
-    fi
-    local list name
+    [[ -d "$CFGDIR" ]] || { debug "ℹ️  No config directory, nothing to stop"; return 0; }
+    local list name stopped=0
     list="$(resolve_server_selector "$only")" || return 1
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
@@ -602,10 +616,14 @@ stop_servers() {
                 tmux) tmux kill-session -t "=$name" ;;
                 screen) screen -S "$name" -X quit ;;
             esac
-        elif [[ -n "$only" && "$only" != "--all" ]]; then
-            info "⏩ ${name} is not running"
+            stopped=$((stopped + 1))
         fi
     done <<<"$list"
+    if (( stopped )); then
+        info "🛑 Stopped ${stopped} server(s)"
+    else
+        debug "ℹ️  No servers were running"
+    fi
 }
 
 # update-zserv still stops every session before it replaces the binary.
@@ -616,7 +634,7 @@ stop_all_servers() {
 status_servers() {
     require_session
     [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}"
-    info "📊 Server status:"
+    show "📊 Server status:"
     local name status found=0
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
@@ -634,10 +652,10 @@ status_servers() {
         else
             status="🔴 not running"
         fi
-        printf '  %s  %s\n' "$status" "$name"
+        show "  ${status}  ${name}"
     done < <(list_server_names)
     if (( found == 0 )); then
-        info "  (no server directories in ${CFGDIR})"
+        show "  (no server directories in ${CFGDIR})"
     fi
 }
 
@@ -660,9 +678,19 @@ declare -A DAEMON_NEXT=()
 declare -A DAEMON_PENDING_FP=()
 declare -A DAEMON_PENDING_SINCE=()
 
+# One line in daemon.log, and the same line on a terminal. The daemon process
+# already has stderr pointed at that file, so printing there would write it
+# twice. A command typed at the shell does not, so it prints as well.
 daemon_log() {
+    local line
+    line="$(printf '[%s] %s' "$(date '+%F %T')" "$*")"
     mkdir -p "$LOGDIR"
-    printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$DAEMON_LOG"
+    if [[ -e /dev/fd/3 ]]; then
+        printf '%s\n' "$line" >&2
+    else
+        printf '%s\n' "$line" >>"$DAEMON_LOG"
+        printf '%s\n' "$line" >&2
+    fi
 }
 
 # A live peer answers noop. A leftover socket file is not a running daemon.
@@ -711,13 +739,22 @@ ensure_daemon_and_request() {
         daemon_start quiet || return 1
     fi
     reply="$(daemon_request "$@")" || {
-        echo "❌ The daemon did not answer" >&2
+        log "❌ The daemon did not answer"
         return 1
     }
     code="${reply%%|*}"
     reply="${reply#*|}"
     if [[ -n "$reply" ]]; then
-        printf '%s\n' "$reply" >&2
+        local piece
+        while IFS= read -r piece; do
+            [[ -n "$piece" ]] || continue
+            # The daemon already stamped its own line. Do not stamp it again.
+            if [[ "$piece" == \[*\]\ * ]]; then
+                printf '%s\n' "$piece" >&2
+            else
+                log "$piece"
+            fi
+        done <<< "${reply//$' | '/$'\n'}"
     fi
     [[ "$code" == "0" ]]
 }
@@ -740,7 +777,6 @@ note_start_failure() {
     if (( fails >= MAXCRASH )); then
         DAEMON_NEXT["$name"]=$((now + RESTART_DELAY * fails))
         daemon_log "${name}: ${fails} start failures, backing off"
-        info "⚠️  ${name} failed to start ${fails} times; backing off"
     fi
 }
 
@@ -767,9 +803,8 @@ reconcile_one() {
 
     if (( want_down )); then
         if session_exists "$name"; then
-            info "🛑 ${name} should be down"
             kill_session_if_any "$name"
-            daemon_log "stopped ${name} (disabled or stopped)"
+            daemon_log "stopped ${name}"
         fi
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
@@ -795,7 +830,6 @@ reconcile_one() {
         if (( now - since < CONFIG_SETTLE || now - mtime < CONFIG_SETTLE )); then
             return 0
         fi
-        info "♻️  ${name} config changed; restarting"
         daemon_log "config changed, restarting ${name}"
         force="force"
     fi
@@ -804,7 +838,6 @@ reconcile_one() {
 
     if [[ "$force" == "force" ]] || { (( ! alive )) && session_exists "$name"; }; then
         if session_exists "$name"; then
-            info "❎ Replacing session ${name}"
             kill_session_if_any "$name"
         fi
         alive=0
@@ -822,12 +855,23 @@ reconcile_one() {
     if run_server "$name"; then
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
-        daemon_log "started ${name}"
         return 0
     fi
     note_start_failure "$name"
-    daemon_log "start failed for ${name}"
     return 1
+}
+
+# restart --all. A server with nostart stays out. stopped is cleared, so a
+# server the operator stopped comes back.
+restart_enabled() {
+    local name rc=0
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
+        clear_stopped "$name"
+        reconcile_one "$name" force || rc=1
+    done < <(list_server_names)
+    return "$rc"
 }
 
 reconcile_all() {
@@ -855,6 +899,19 @@ reconcile_all() {
     return "$failed"
 }
 
+# Keep what a function printed, and append the same bytes to the daemon log.
+# The daemon's stderr is already that log, so a pipe here would take the
+# lines away from it. The file is what the client is shown.
+capture() {
+    local cap
+    cap="$(mktemp "${TMPDIR:-/tmp}/zserv-daemon.XXXXXX")"
+    "$@" > >(tee -a "$DAEMON_LOG" >>"$cap") 2>&1
+    local rc=$?
+    CAPTURED="$(cat "$cap")"
+    rm -f -- "$cap"
+    return "$rc"
+}
+
 # One daemon command. Prints "<code>|<text>" for the client.
 daemon_apply() {
     local line="$1" cmd arg text rc name extra
@@ -871,7 +928,8 @@ daemon_apply() {
             text="ok"
             ;;
         reconcile)
-            text="$(reconcile_all 2>&1)" || rc=1
+            capture reconcile_all || rc=1
+            text="$CAPTURED"
             ;;
         start)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
@@ -887,7 +945,8 @@ daemon_apply() {
                 }
                 clear_stopped "$arg"
             fi
-            text="$(reconcile_all 2>&1)" || rc=1
+            capture reconcile_all || rc=1
+            text="$CAPTURED"
             ;;
         stop)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
@@ -903,24 +962,22 @@ daemon_apply() {
                 }
                 mark_stopped "$arg"
             fi
-            text="$(reconcile_all 2>&1)" || rc=1
+            capture reconcile_all || rc=1
+            text="$CAPTURED"
             ;;
         restart)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
             if [[ "$arg" == "--all" ]]; then
-                while IFS= read -r name; do
-                    [[ -n "$name" ]] || continue
-                    [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
-                    clear_stopped "$name"
-                    reconcile_one "$name" force || rc=1
-                done < <(list_server_names)
+                capture restart_enabled || rc=1
+                text="$CAPTURED"
             else
                 resolve_server_selector "$arg" >/dev/null || {
                     printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
                     return 0
                 }
                 clear_stopped "$arg"
-                text="$(reconcile_one "$arg" force 2>&1)" || rc=1
+                capture reconcile_one "$arg" force || rc=1
+                text="$CAPTURED"
             fi
             ;;
         reload|shutdown)
@@ -947,8 +1004,7 @@ daemon_main() {
     require_session
     mkdir -p "$RUNDIR" "$LOGDIR"
     if ! daemon_lock_acquire; then
-        daemon_log "not starting: another daemon holds ${RUNDIR}/daemon.lock"
-        echo "❌ A daemon is already running for ${INSTALL_DIR}" >&2
+        log "❌ A daemon is already running for ${INSTALL_DIR}"
         return 1
     fi
     rm -f -- "$DAEMON_SOCK"
@@ -1060,7 +1116,7 @@ daemon_start() {
     local quiet="${1:-}" i
     mkdir -p "$RUNDIR" "$LOGDIR"
     if daemon_is_running; then
-        [[ "$quiet" == "quiet" ]] || info "✅ Daemon is already running"
+        [[ "$quiet" == "quiet" ]] || debug "✅ Daemon is already running"
         return 0
     fi
     [[ -S "$DAEMON_SOCK" ]] && rm -f -- "$DAEMON_SOCK"
@@ -1071,7 +1127,9 @@ daemon_start() {
     # The daemon's own output is daemon.log, not the caller's tty.
     (
         exec 8>&- 9>&-
-        setsid "$0" daemon run >>"$DAEMON_LOG" 2>&1 </dev/null &
+        # stderr is the log. fd 3 is the same file, used when a command reply
+        # borrows stderr: stdout of that work still has somewhere to go.
+        setsid "$0" daemon run 3>>"$DAEMON_LOG" >>"$DAEMON_LOG" 2>&1 </dev/null &
     )
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
         if daemon_is_running; then
@@ -1080,7 +1138,7 @@ daemon_start() {
         fi
         sleep 0.25
     done
-    echo "❌ Daemon did not come up. See ${DAEMON_LOG}" >&2
+    log "❌ Daemon did not come up. See ${DAEMON_LOG}"
     return 1
 }
 
@@ -1097,19 +1155,25 @@ daemon_stop() {
         sleep 0.25
     done
     if daemon_is_running; then
-        echo "❌ Daemon is still running" >&2
+        log "❌ Daemon is still running"
         return 1
     fi
     info "✅ Daemon stopped (server sessions were left as they are)"
+}
+
+# A snapshot for the person who asked. Not a log: nothing here is an event,
+# and the daemon's own file is not the place for it.
+show() {
+    printf '%s\n' "$*" >&2
 }
 
 daemon_status() {
     local pid=""
     if daemon_is_running; then
         [[ -f "$DAEMON_PID" ]] && pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
-        info "🟢 Daemon running${pid:+ (pid ${pid})}"
+        show "🟢 Daemon running${pid:+ (pid ${pid})}"
     else
-        info "🔴 Daemon is not running"
+        show "🔴 Daemon is not running"
     fi
     status_servers
 }
@@ -1121,9 +1185,9 @@ daemon_status() {
 rotate_logs() {
     [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}"
     need_cmd gzip
-    local stamp logfile rotated
+    local stamp logfile rotated rotated_any=0
     stamp="$(date '+%Y%m%d-%H%M%S')"
-    info "[$(date '+%F %T')] Rotating logs..."
+    debug "Rotating logs"
     shopt -s nullglob
     for logfile in "${CFGDIR}"/*/log/crash.log "${CFGDIR}"/*/log/stdout.log "${LOGDIR}"/*.log; do
         [[ -f "$logfile" && -s "$logfile" ]] || continue
@@ -1131,7 +1195,8 @@ rotate_logs() {
         cp -p -- "$logfile" "$rotated"
         : >"$logfile"
         gzip -f -- "$rotated"
-        info "  rotated ${logfile}"
+        info "rotated ${logfile}"
+        rotated_any=1
     done
     shopt -u nullglob
     find "$CFGDIR" "$LOGDIR" -type f \( \
@@ -1139,7 +1204,11 @@ rotate_logs() {
         -name 'update.log.*.gz' -o -name 'rotate.log.*.gz' -o \
         -name 'watchdog.log.*.gz' -o -name 'daemon.log.*.gz' \
     \) -mtime +30 -delete 2>/dev/null || true
-    info "✅ Log rotation complete"
+    if (( rotated_any )); then
+        info "✅ Log rotation complete"
+    else
+        debug "✅ Log rotation complete (nothing to rotate)"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1257,7 @@ update_zserv() {
     mkdir -p "$BINDIR" "$LOGDIR"
 
     local url tmpdir archive new_bin oldver="" newver=""
-    info "🔄 Looking up the latest zserv build..."
+    debug "🔄 Looking up the latest zserv build..."
     url="$(latest_zserv_url)" || die "Could not download the ZDaemon downloads page"
     [[ -n "$url" ]] || die "Could not find a linux26 zserv archive on the downloads page"
 
@@ -1197,7 +1266,7 @@ update_zserv() {
     trap "rm -rf -- $(printf '%q' "$tmpdir")" RETURN
 
     archive="${tmpdir}/zserv.tgz"
-    info "⬇️  zserv"
+    debug "⬇️  zserv"
     curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$archive" "$url" \
         || die "Download failed: ${url}"
     mkdir -p "${tmpdir}/unpacked"
@@ -1214,16 +1283,25 @@ update_zserv() {
     fi
 
     if [[ -n "$oldver" && "$oldver" == "$newver" ]]; then
-        info "✅ zserv is already up to date (${newver})"
+        debug "✅ zserv is already up to date (${newver})"
         return 0
     fi
 
     local servers_were_stopped=0 tries=0
+    local -a bring_back=()
     if [[ -e "$ZSERV_BIN" ]]; then
-        info "🛑 Stopping servers before replacing zserv${oldver:+ (${oldver} → ${newver})}"
+        # Remember who was actually up. stop marks every server stopped, and
+        # start --all does not clear that: it is how an operator keeps a
+        # server down. Only the ones this update stopped come back. A server
+        # with nostart, or one already stopped, stays that way.
+        local name
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            server_wants_down "$name" && continue
+            bring_back+=("$name")
+        done < <(list_server_names)
         # Through the daemon when it is up, so a reconcile tick cannot start
-        # a server on the binary this function is about to replace. stopped
-        # is cleared again by the start below.
+        # a server on the binary this function is about to replace.
         if daemon_is_running; then
             ensure_daemon_and_request stop --all || die "Could not stop servers through the daemon"
         else
@@ -1248,10 +1326,19 @@ update_zserv() {
     install -m 755 "$new_bin" "$ZSERV_BIN"
 
     if (( servers_were_stopped )); then
-        info "🚀 Restarting servers"
-        ensure_daemon_and_request start --all
+        local name
+        for name in "${bring_back[@]+"${bring_back[@]}"}"; do
+            clear_stopped "$name"
+        done
+        if ((${#bring_back[@]})); then
+            ensure_daemon_and_request start --all
+        fi
     fi
-    info "✅ zserv is now ${newver}"
+    if [[ -n "$oldver" ]]; then
+        info "✅ zserv ${oldver} → ${newver}"
+    else
+        info "✅ zserv ${newver} installed"
+    fi
 }
 
 
@@ -1394,7 +1481,7 @@ manual_add() {
 print_wad_summary() {
     local name="$1" i
     if ((${#MANUAL_WADS[@]} == 0)); then
-        info "✅ Wads for ${name} are ready"
+        debug "✅ Wads for ${name} are ready"
         return 0
     fi
     info "⚠️  Put these into ${WADDIR} by hand:"
@@ -1446,10 +1533,10 @@ link_commercial_name() {
         rm -f -- "$path" || return 1
     elif [[ -e "$path" ]]; then
         if same_inode "$path" "$src"; then
-            info "  ${asked} is ${standin}"
+            debug "  ${asked} is ${standin}"
             return 0
         fi
-        info "  ${asked} is a real file, left in place"
+        debug "  ${asked} is a real file, left in place"
         return 0
     fi
     ln -- "$src" "$path" || return 1
@@ -1516,9 +1603,9 @@ fetch_freedoom_members() {
         have="$(recorded_wad_version "$member" || true)"
         # A file with no stamp was put here by hand. Leave it.
         if wad_present "$member" && [[ -z "$have" ]]; then
-            info "  ${member} already in ${WADDIR}"
+            debug "  ${member} already in ${WADDIR}"
         elif wad_present "$member" && [[ "$have" == "$FREEDOOM_VERSION" ]]; then
-            info "  ${member} already at FreeDoom ${FREEDOOM_VERSION}"
+            debug "  ${member} already at FreeDoom ${FREEDOOM_VERSION}"
         else
             still+=("$member")
         fi
@@ -1531,7 +1618,7 @@ fetch_freedoom_members() {
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/freedoom.zip"
-    info "⬇️  FreeDoom ${FREEDOOM_VERSION}"
+    debug "⬇️  FreeDoom ${FREEDOOM_VERSION}"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$FREEDOOM_URL"; then
         info "❌ FreeDoom download failed"
         for member in "${still[@]}"; do
@@ -1542,7 +1629,7 @@ fetch_freedoom_members() {
     for member in "${still[@]}"; do
         have="$(recorded_wad_version "$member" || true)"
         if wad_present "$member" && [[ -z "$have" || "$have" == "$FREEDOOM_VERSION" ]]; then
-            info "  ${member} already in ${WADDIR}"
+            debug "  ${member} already in ${WADDIR}"
             continue
         fi
         if ! unzip -p "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" >"${WADDIR}/${member}.partial"; then
@@ -1579,11 +1666,11 @@ fetch_blasphemer() {
     local tmp zip have=""
     have="$(recorded_wad_version "blasphem.wad" || true)"
     if wad_present "blasphem.wad" && [[ -z "$have" ]]; then
-        info "  blasphem.wad already in ${WADDIR}"
+        debug "  blasphem.wad already in ${WADDIR}"
         return 0
     fi
     if wad_present "blasphem.wad" && [[ "$have" == "$BLASPHEMER_VERSION" ]]; then
-        info "  blasphem.wad already at Blasphemer ${BLASPHEMER_VERSION}"
+        debug "  blasphem.wad already at Blasphemer ${BLASPHEMER_VERSION}"
         return 0
     fi
     need_cmd curl || return 1
@@ -1593,7 +1680,7 @@ fetch_blasphemer() {
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/blasphem.zip"
-    info "⬇️  Blasphemer ${BLASPHEMER_VERSION}"
+    debug "⬇️  Blasphemer ${BLASPHEMER_VERSION}"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL"; then
         rm -f -- "${WADDIR}/blasphem.wad.partial"
         info "❌ Blasphemer download failed"
@@ -1631,7 +1718,7 @@ fetch_wads_with_getwad() {
         return 1
     fi
     for wad in "${want[@]}"; do
-        info "⬇️  ${wad}"
+        debug "⬇️  ${wad}"
     done
     log="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX.log")"
     "$GETWAD_BIN" -d "$WADDIR" "${want[@]}" >"$log" 2>&1 || true
@@ -1682,7 +1769,7 @@ ensure_wads_for() {
     if [[ -n "$optional" ]]; then
         list="${list}"$'\n'"${optional}"
     fi
-    info "📦 Wads for ${name}"
+    debug "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
         why=""
@@ -1693,11 +1780,11 @@ ensure_wads_for() {
         if standin="$(free_standin "$wad")"; then
             if [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]] \
                 && ! same_inode "${WADDIR}/${wad}" "${WADDIR}/${standin}"; then
-                info "  ${wad} already in ${WADDIR}"
+                debug "  ${wad} already in ${WADDIR}"
                 continue
             fi
         elif [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]]; then
-            info "  ${wad} already in ${WADDIR}"
+            debug "  ${wad} already in ${WADDIR}"
             continue
         fi
         if is_heretic_name "$wad"; then
@@ -1708,7 +1795,7 @@ ensure_wads_for() {
             if ! wad_present "blasphem.wad" || { [[ -n "$have" && "$have" != "$BLASPHEMER_VERSION" ]]; }; then
                 needed+=("blasphem.wad")
             else
-                info "  blasphem.wad already in ${WADDIR}"
+                debug "  blasphem.wad already in ${WADDIR}"
             fi
             continue
         elif standin="$(free_standin "$wad")"; then
@@ -1716,7 +1803,7 @@ ensure_wads_for() {
             link_to+=("$standin")
             wad="$standin"
             if wad_present "$wad" && { [[ -z "$(recorded_wad_version "$wad" || true)" ]] || [[ "$(recorded_wad_version "$wad" || true)" == "$FREEDOOM_VERSION" ]]; }; then
-                info "  ${wad} already in ${WADDIR}"
+                debug "  ${wad} already in ${WADDIR}"
                 continue
             fi
         elif [[ "${wad,,}" == "tnt.wad" || "${wad,,}" == "plutonia.wad" ]]; then
@@ -1810,19 +1897,19 @@ update_getwad() {
     mkdir -p "$BINDIR"
     need_cmd curl
     current="$(installed_getwad_version || true)"
-    info "🔄 Looking up the latest getwad release..."
+    debug "🔄 Looking up the latest getwad release..."
     pair="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}"
     tag="${pair%% *}"
     latest="${pair#* }"
     if [[ -n "$current" && -x "$GETWAD_BIN" ]] && ! version_gt "$latest" "$current"; then
-        info "✅ getwad is already up to date (${current})"
+        debug "✅ getwad is already up to date (${current})"
         return 0
     fi
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad-release.XXXXXX")"
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
-    info "⬇️  getwad ${latest} (${tag})"
+    debug "⬇️  getwad ${latest} (${tag})"
     curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
@@ -1881,15 +1968,15 @@ update_self() {
     [[ -f "$target" ]] || die "No installed script at ${target}. Run the installer first."
     current="$(manager_version_of "$target" || true)"
     [[ -n "$current" ]] || die "Installed script has no MANAGER_VERSION"
-    info "🔄 Looking up the latest manager release..."
+    debug "🔄 Looking up the latest manager release..."
     tag="$(latest_manager_tag)" || die "Could not read the latest release from ${GETWAD_API}"
     if ! version_gt "${tag#v}" "$current"; then
-        info "✅ zserv_manager.sh is already up to date (${current})"
+        debug "✅ zserv_manager.sh is already up to date (${current})"
         return 0
     fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
     remote="${LATEST_BASE}/${MANAGER_NAME}"
-    info "⬇️  ${MANAGER_NAME} (${tag})"
+    debug "⬇️  ${MANAGER_NAME} (${tag})"
     curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
         || { rm -f -- "$tmp"; die "Could not download ${remote}"; }
     got="$(manager_version_of "$tmp" || true)"
@@ -1956,6 +2043,7 @@ Environment (all optional):
   RESTART_DELAY   Seconds of backoff per failure after that (default: ${RESTART_DELAY})
   DAEMON_INTERVAL Seconds between config checks (default: ${DAEMON_INTERVAL})
   CONFIG_SETTLE   Seconds a config edit must sit still (default: ${CONFIG_SETTLE})
+  LOG_DEBUG       1 also logs checks that changed nothing (default: ${LOG_DEBUG})
   SESSION_TYPE    Force 'tmux' or 'screen' (default: tmux if present, else screen)
   ZSERV_BIN       zserv binary (default: ${ZSERV_BIN})
   GETWAD_BIN      getwad binary (default: ${GETWAD_BIN})
@@ -2077,8 +2165,8 @@ main() {
             ;;
         rotate) rotate_logs ;;
         *)
-            echo "❌ Unknown command: ${cmd}" >&2
-            echo "Run: $0 help" >&2
+            log "❌ Unknown command: ${cmd}"
+            log "Run: $0 help"
             return 1
             ;;
     esac
