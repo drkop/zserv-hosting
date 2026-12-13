@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.3"
+MANAGER_VERSION="1.1.4"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -23,6 +23,139 @@ MANAGER_VERSION="1.1.3"
 set -euo pipefail
 
 umask 077
+
+# Directories and half-written files a download must not leave behind.
+# The in-memory list is what this process removes on EXIT. The same paths are
+# appended to run/cleanup the moment they are created, because a KILL of the
+# process group does not run the trap. daemon stop reads that file after the
+# group is dead and removes whatever the trap did not. A client command such
+# as status never writes the file, so its EXIT trap cannot delete a download
+# the daemon still has open.
+CLEANUP_DIRS=()
+CLEANUP_FILES=()
+
+cleanup_list_file() {
+    printf '%s\n' "${RUNDIR}/cleanup"
+}
+
+cleanup_persist_add() {
+    local path="$1"
+    [[ -n "${RUNDIR:-}" && -n "$path" ]] || return 0
+    mkdir -p "$RUNDIR"
+    printf '%s\n' "$path" >> "$(cleanup_list_file)"
+}
+
+cleanup_persist_drop() {
+    local drop="$1" file tmp line
+    [[ -n "${RUNDIR:-}" && -n "$drop" ]] || return 0
+    file="$(cleanup_list_file)"
+    [[ -f "$file" ]] || return 0
+    tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-cleanup.XXXXXX")"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "$drop" ]] && continue
+        [[ -n "$line" ]] || continue
+        printf '%s\n' "$line"
+    done <"$file" >"$tmp"
+    mv -f -- "$tmp" "$file"
+}
+
+cleanup_register_dir() {
+    CLEANUP_DIRS+=("$1")
+    cleanup_persist_add "$1"
+}
+
+cleanup_register_file() {
+    CLEANUP_FILES+=("$1")
+    cleanup_persist_add "$1"
+}
+
+cleanup_forget_dir() {
+    local drop="$1" kept=() dir
+    for dir in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
+        [[ "$dir" == "$drop" ]] && continue
+        kept+=("$dir")
+    done
+    CLEANUP_DIRS=("${kept[@]+"${kept[@]}"}")
+    cleanup_persist_drop "$drop"
+}
+
+cleanup_forget_file() {
+    local drop="$1" kept=() file
+    for file in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
+        [[ "$file" == "$drop" ]] && continue
+        kept+=("$file")
+    done
+    CLEANUP_FILES=("${kept[@]+"${kept[@]}"}")
+    cleanup_persist_drop "$drop"
+}
+
+# Remove one recorded path. A directory goes with its contents. A file is
+# unlinked. Anything else is ignored.
+cleanup_remove_path() {
+    local path="$1"
+    [[ -n "$path" ]] || return 0
+    if [[ -d "$path" && ! -L "$path" ]]; then
+        rm -rf -- "$path" 2>/dev/null || true
+    else
+        rm -f -- "$path" 2>/dev/null || true
+    fi
+}
+
+cleanup_run() {
+    local item
+    for item in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
+        cleanup_remove_path "$item"
+        cleanup_persist_drop "$item"
+    done
+    for item in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
+        cleanup_remove_path "$item"
+        cleanup_persist_drop "$item"
+    done
+    CLEANUP_DIRS=()
+    CLEANUP_FILES=()
+}
+
+# What a killed daemon could not remove itself. The paths it wrote to
+# run/cleanup before the signal, plus a half-written wad in this tree.
+# Called only after that daemon's process group is gone, so a live curl is
+# not still writing into the directory. Nothing outside the recorded paths
+# and this WADDIR is touched.
+cleanup_abandoned() {
+    local file line
+    if [[ -n "${RUNDIR:-}" ]]; then
+        file="$(cleanup_list_file)"
+        if [[ -f "$file" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                cleanup_remove_path "$line"
+            done <"$file"
+            rm -f -- "$file"
+        fi
+    fi
+    if [[ -d "${WADDIR:-}" ]]; then
+        find "$WADDIR" -maxdepth 1 -type f -name '*.partial' -delete 2>/dev/null || true
+        find "$WADDIR" -maxdepth 1 -type f -name '.*.replaced.*' -delete 2>/dev/null || true
+    fi
+}
+
+on_exit_cleanup() {
+    trap '' EXIT INT TERM
+    cleanup_run
+}
+
+on_signal_cleanup() {
+    trap '' EXIT INT TERM
+    cleanup_run
+    # The normal path removes these after the loop. A signal never gets there.
+    if [[ -n "${RUNDIR:-}" ]]; then
+        rm -f -- "${RUNDIR}/manager.sock" "${RUNDIR}/manager.pid" \
+            "${RUNDIR}/daemon.to" "${RUNDIR}/daemon.from" \
+            "${RUNDIR}/daemon.lock" "${RUNDIR}/activity" 2>/dev/null || true
+    fi
+    exit 143
+}
+
+trap on_exit_cleanup EXIT
+trap on_signal_cleanup INT TERM
 
 # ---------------------------------------------------------------------------
 # Paths and defaults. Override any of these in the environment.
@@ -61,11 +194,11 @@ FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.12.1}"
 FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
 # Blasphemer is the free Heretic IWAD. zserv only accepts it under its own name.
 BLASPHEMER_VERSION="${BLASPHEMER_VERSION:-0.1.8}"
+BLASPHEMER_URL="${BLASPHEMER_URL:-https://github.com/Blasphemer/blasphemer/releases/download/v${BLASPHEMER_VERSION}/blasphem-${BLASPHEMER_VERSION}.zip}"
 # Extensions a downloaded archive may contribute. zserv loads wad.
 # pk3 is a Skulltag package and is not in this list. Override with a
 # space-separated list, for example WAD_EXTENSIONS=".wad .deh".
 WAD_EXTENSIONS="${WAD_EXTENSIONS:-.wad}"
-BLASPHEMER_URL="${BLASPHEMER_URL:-https://github.com/Blasphemer/blasphemer/releases/download/v${BLASPHEMER_VERSION}/blasphem-${BLASPHEMER_VERSION}.zip}"
 
 # Populated by detect_session_type. An inherited empty value is "auto".
 SESSION_TYPE="${SESSION_TYPE:-}"
@@ -721,10 +854,27 @@ clear_activity() {
 }
 
 # What status prints. A file left by a dead daemon is not current work.
+# Do not ask the socket: during a wad download it is busy, and a noop would
+# wait out DAEMON_REPLY_TIMEOUT and then report the daemon as down. The pid
+# file and a live process are enough. A stale pid with no process is not.
+# True when this pid is a live process, not a zombie and not gone.
+pid_is_alive() {
+    local pid="$1" state=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    [[ -r "/proc/${pid}/stat" ]] || return 1
+    state="$(awk '{print $3}' "/proc/${pid}/stat" 2>/dev/null || true)"
+    [[ -n "$state" && "$state" != "Z" ]]
+}
+
 activity_line() {
-    local text=""
+    local text="" pid=""
     [[ -s "$DAEMON_ACTIVITY" ]] || return 0
-    daemon_is_running || return 0
+    # A leftover socket is not a running daemon. Skip the noop request: the
+    # socket is busy for the whole download, and that request would wait.
+    [[ -S "$DAEMON_SOCK" ]] || return 0
+    [[ -f "$DAEMON_PID" ]] || return 0
+    pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
+    pid_is_alive "$pid" || return 0
     text="$(head -n 1 "$DAEMON_ACTIVITY" 2>/dev/null || true)"
     text="${text//$'\r'/}"
     [[ -n "$text" ]] || return 0
@@ -737,6 +887,16 @@ activity_line() {
 daemon_is_running() {
     [[ -S "$DAEMON_SOCK" ]] || return 1
     daemon_request noop >/dev/null 2>&1
+}
+
+# The process that still holds the socket. noop cannot see it while that
+# process is inside a wad download: the request waits out the timeout and
+# then looks like "not running". The pid file is written by that process.
+daemon_pid_alive() {
+    local pid=""
+    [[ -f "$DAEMON_PID" ]] || return 1
+    pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
+    pid_is_alive "$pid"
 }
 
 # One request, one reply line: "<exitcode>|<text>". Timeout rather than hang
@@ -850,7 +1010,6 @@ reconcile_one() {
         clear_start_failure "$name"
         unset 'DAEMON_PENDING_FP[$name]'
         unset 'DAEMON_PENDING_SINCE[$name]'
-        clear_activity
         return 0
     fi
 
@@ -886,7 +1045,6 @@ reconcile_one() {
     if (( alive )); then
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
-        clear_activity
         return 0
     fi
 
@@ -897,11 +1055,9 @@ reconcile_one() {
     if run_server "$name"; then
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
-        clear_activity
         return 0
     fi
     note_start_failure "$name"
-    clear_activity
     return 1
 }
 
@@ -946,16 +1102,17 @@ reconcile_all() {
     return "$failed"
 }
 
-# Keep what a function printed, and append the same bytes to the daemon log.
-# The daemon's stderr is already that log, so a pipe here would take the
-# lines away from it. The file is what the client is shown.
+# Run the work in this process. A pipe would put the download in another
+# bash, and a signal would not run that bash's cleanup. The daemon's own
+# stderr is already the log, so the lines land there without a copy.
 capture() {
-    local cap
-    cap="$(mktemp "${TMPDIR:-/tmp}/zserv-daemon.XXXXXX")"
-    "$@" > >(tee -a "$DAEMON_LOG" >>"$cap") 2>&1
-    local rc=$?
-    CAPTURED="$(cat "$cap")"
-    rm -f -- "$cap"
+    local rc=0
+    if "$@"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    CAPTURED=""
     return "$rc"
 }
 
@@ -1100,8 +1257,16 @@ daemon_main() {
         return 1
     fi
     rm -f -- "$DAEMON_SOCK"
-    printf '%s\n' "$$" >"$DAEMON_PID"
-    daemon_log "daemon pid $$ listening (${SESSION_TYPE})"
+    # Own process group. curl, sleep, the fifo bash and python stay in it, so
+    # one signal stops the download. tmux and screen sessions are a different
+    # group: they are started with their own setsid-like detach and are not
+    # children we kill. $$ is the setsid parent; BASHPID is the listener.
+    if [[ "${DAEMON_LEADER:-}" != "1" ]]; then
+        export DAEMON_LEADER=1
+        exec setsid "$0" daemon run
+    fi
+    printf '%s\n' "$BASHPID" >"$DAEMON_PID"
+    daemon_log "daemon pid ${BASHPID} listening (${SESSION_TYPE})"
     # The first reconcile waits for the socket. Doing it here downloads every
     # missing wad before a client can connect, and daemon start looks dead.
 
@@ -1200,9 +1365,15 @@ PY
         esac
     done
     exec 6>&- 7>&-
+    # The python listener and any download still in this group. A session is
+    # not in the group. Negative pid is the process group of this leader.
+    kill -TERM -$$ 2>/dev/null || true
     wait || true
     rm -f -- "$DAEMON_SOCK" "$DAEMON_PID" "$to_py" "$from_py"
     clear_activity
+    cleanup_run
+    CLEANUP_DIRS=()
+    CLEANUP_FILES=()
     daemon_log "daemon stopped"
     if (( reload_after )); then
         local next
@@ -1234,11 +1405,11 @@ daemon_start() {
         # borrows stderr: stdout of that work still has somewhere to go.
         setsid "$0" daemon run 3>>"$DAEMON_LOG" >>"$DAEMON_LOG" 2>&1 </dev/null &
     )
-    # READY is sent before the first reconcile, so this is a few ticks unless
-    # the socket itself fails to open. The cap covers a slow machine, not a
-    # wad download.
+    # READY is sent before the first reconcile, so the socket and the pid are
+    # up within a few ticks. Do not wait for noop: the first reconcile may
+    # already be downloading a wad, and that request would sit until it ends.
     for i in $(seq 1 80); do
-        if daemon_is_running; then
+        if [[ -S "$DAEMON_SOCK" ]] && daemon_pid_alive; then
             [[ "$quiet" == "quiet" ]] || info "✅ Daemon is running"
             return 0
         fi
@@ -1248,22 +1419,65 @@ daemon_start() {
     return 1
 }
 
+# True while the listener or anything still inside its process group is alive.
+# curl and python are in that group. A tmux or screen session is not.
+daemon_group_alive() {
+    local pid="" pgid=""
+    daemon_pid_alive && return 0
+    [[ -f "$DAEMON_PID" ]] || return 1
+    pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$pgid" =~ ^[0-9]+$ ]] || return 1
+    # A zombie leader still has a pgid. Alive means some member is not Z.
+    ps -o stat= -g "$pgid" 2>/dev/null | grep -vq Z
+}
+
 daemon_stop() {
-    local i
-    if ! daemon_is_running; then
+    local i pid="" pgid=""
+    if ! daemon_group_alive && ! daemon_is_running; then
         rm -f -- "$DAEMON_SOCK" "$DAEMON_PID"
         info "ℹ️  Daemon is not running"
         return 0
     fi
-    daemon_request shutdown >/dev/null 2>&1 || true
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        daemon_is_running || break
+    [[ -f "$DAEMON_PID" ]] && pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
+    # One second for an idle daemon to leave on its own. A download does not
+    # read the socket, so do not wait DAEMON_REPLY_TIMEOUT. The signal goes to
+    # the process group: listener, python, curl, sleep. Not to server sessions.
+    DAEMON_REPLY_TIMEOUT=1 daemon_request shutdown >/dev/null 2>&1 || true
+    for i in 1 2 3 4; do
+        daemon_group_alive || break
         sleep 0.25
     done
-    if daemon_is_running; then
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if daemon_group_alive; then
+        if [[ "$pgid" =~ ^[0-9]+$ ]]; then
+            kill -TERM -- "-${pgid}" 2>/dev/null || true
+        fi
+        for i in 1 2 3 4 5 6 7 8; do
+            daemon_group_alive || break
+            sleep 0.25
+        done
+    fi
+    if daemon_group_alive; then
+        if [[ "$pgid" =~ ^[0-9]+$ ]]; then
+            kill -KILL -- "-${pgid}" 2>/dev/null || true
+        fi
+        for i in 1 2 3 4; do
+            daemon_group_alive || break
+            sleep 0.25
+        done
+    fi
+    if daemon_group_alive; then
         log "❌ Daemon is still running"
         return 1
     fi
+    cleanup_abandoned
+    rm -f -- "$DAEMON_SOCK" "$DAEMON_PID" \
+        "${RUNDIR}/daemon.to" "${RUNDIR}/daemon.from" \
+        "${RUNDIR}/activity"
     info "✅ Daemon stopped (server sessions were left as they are)"
 }
 
@@ -1368,8 +1582,7 @@ update_zserv() {
     [[ -n "$url" ]] || die "Could not find a linux26 zserv archive on the downloads page"
 
     tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/zserv-update.XXXXXX")"
-    # shellcheck disable=SC2064 # expand now so cleanup sees this directory
-    trap "rm -rf -- $(printf '%q' "$tmpdir")" RETURN
+    cleanup_register_dir "$tmpdir"
 
     archive="${tmpdir}/zserv.tgz"
     debug "⬇️  zserv"
@@ -1727,8 +1940,7 @@ fetch_freedoom_members() {
     need_cmd unzip || return 1
     mkdir -p "$WADDIR"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/freedoom.XXXXXX")"
-    # shellcheck disable=SC2064
-    trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
+    cleanup_register_dir "$tmp"
     zip="${tmp}/freedoom.zip"
     set_activity "Downloading $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
     info "⬇️  $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
@@ -1745,8 +1957,10 @@ fetch_freedoom_members() {
             debug "  ${member} already in ${WADDIR}"
             continue
         fi
+        cleanup_register_file "${WADDIR}/${member}.partial"
         if ! unzip -p "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" >"${WADDIR}/${member}.partial"; then
             rm -f -- "${WADDIR}/${member}.partial"
+            cleanup_forget_file "${WADDIR}/${member}.partial"
             info "❌ FreeDoom archive has no ${member}"
             manual_add "$member" "not in the FreeDoom archive"
             rc=1
@@ -1754,17 +1968,20 @@ fetch_freedoom_members() {
         fi
         if [[ ! -s "${WADDIR}/${member}.partial" ]]; then
             rm -f -- "${WADDIR}/${member}.partial"
+            cleanup_forget_file "${WADDIR}/${member}.partial"
             info "❌ FreeDoom archive has no ${member}"
             manual_add "$member" "not in the FreeDoom archive"
             rc=1
             continue
         fi
         if ! replace_live_wad "${WADDIR}/${member}" "${WADDIR}/${member}.partial"; then
+            cleanup_forget_file "${WADDIR}/${member}.partial"
             info "❌ ${member} is in use and could not be replaced"
             manual_add "$member" "could not replace the running file with FreeDoom ${FREEDOOM_VERSION}"
             rc=1
             continue
         fi
+        cleanup_forget_file "${WADDIR}/${member}.partial"
         note_wad_version "$member" "$FREEDOOM_VERSION"
         if [[ -n "$have" ]]; then
             info "  ${member} replaced ${have} → ${FREEDOOM_VERSION}"
@@ -1772,6 +1989,8 @@ fetch_freedoom_members() {
             info "  installed ${member} (FreeDoom ${FREEDOOM_VERSION})"
         fi
     done
+    cleanup_forget_dir "$tmp"
+    rm -rf -- "$tmp"
     return "$rc"
 }
 
@@ -1790,32 +2009,38 @@ fetch_blasphemer() {
     need_cmd unzip || return 1
     mkdir -p "$WADDIR"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/blasphemer.XXXXXX")"
-    # shellcheck disable=SC2064
-    trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
+    cleanup_register_dir "$tmp"
     zip="${tmp}/blasphem.zip"
     set_activity "Downloading blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     info "⬇️  blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL"; then
         rm -f -- "${WADDIR}/blasphem.wad.partial"
+        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
         info "❌ Blasphemer download failed"
         return 1
     fi
+    cleanup_register_file "${WADDIR}/blasphem.wad.partial"
     if ! unzip -p "$zip" "blasphem.wad" >"${WADDIR}/blasphem.wad.partial" \
         || [[ ! -s "${WADDIR}/blasphem.wad.partial" ]]; then
         rm -f -- "${WADDIR}/blasphem.wad.partial"
+        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
         info "❌ Blasphemer archive has no blasphem.wad"
         return 1
     fi
     if ! replace_live_wad "${WADDIR}/blasphem.wad" "${WADDIR}/blasphem.wad.partial"; then
+        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
         info "❌ blasphem.wad is in use and could not be replaced"
         return 1
     fi
+    cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
     note_wad_version "blasphem.wad" "$BLASPHEMER_VERSION"
     if [[ -n "$have" ]]; then
         info "  blasphem.wad replaced ${have} → ${BLASPHEMER_VERSION}"
     else
         info "  installed blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     fi
+    cleanup_forget_dir "$tmp"
+    rm -rf -- "$tmp"
 }
 
 # One getwad run for every name still missing. The program receives the whole
@@ -1836,8 +2061,10 @@ fetch_wads_with_getwad() {
         info "⬇️  ${wad}"
     done
     log="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX.log")"
+    cleanup_register_file "$log"
     "$GETWAD_BIN" -d "$WADDIR" "${want[@]}" >"$log" 2>&1 || true
     rm -f -- "$log"
+    cleanup_forget_file "$log"
     for wad in "${want[@]}"; do
         if wad_present "$wad"; then
             info "  installed ${wad}"
@@ -2027,8 +2254,7 @@ update_getwad() {
         return 0
     fi
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad-release.XXXXXX")"
-    # shellcheck disable=SC2064
-    trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
+    cleanup_register_dir "$tmp"
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
     debug "⬇️  getwad ${latest} (${tag})"
     curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
@@ -2097,6 +2323,7 @@ update_self() {
         return 0
     fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
+    cleanup_register_file "$tmp"
     remote="${LATEST_BASE}/${MANAGER_NAME}"
     debug "⬇️  ${MANAGER_NAME} (${tag})"
     curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
@@ -2120,25 +2347,19 @@ update_self() {
 # Stop the running daemon and start the script just installed. No-op when the
 # version did not change, or when no daemon is up: the next daemon start reads
 # the new file. Server sessions are left as they are; the new daemon reconciles.
+# The version check is the caller's. This only restarts a process that is up,
+# including one that is busy downloading and does not answer the socket.
 restart_daemon_after_update() {
-    local previous="$1" now="$2" i
+    local previous="$1" now="$2"
     [[ -n "$previous" && -n "$now" && "$previous" != "$now" ]] || return 0
-    if ! daemon_is_running; then
+    if ! daemon_pid_alive && ! daemon_is_running; then
         return 0
     fi
     info "🔁 Restarting daemon (${previous} → ${now})"
     # reload re-execs the old process. That process still has the previous
     # script, and $0 may not be the file just installed. Stop it, then start
     # the installed path, which is the new version.
-    daemon_request shutdown >/dev/null 2>&1 || true
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-        daemon_is_running || break
-        sleep 0.25
-    done
-    if daemon_is_running; then
-        log "❌ Daemon is still running the previous script (${previous})"
-        return 1
-    fi
+    daemon_stop || return 1
     daemon_start || return 1
 }
 

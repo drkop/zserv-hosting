@@ -65,7 +65,7 @@ cd zserv-hosting
 
 Run it again whenever you like. An example config you already have is kept, the crontab block is rewritten, and your other crontab lines stay. `~/bin` is added to `PATH` in `~/.profile` for new login shells. The first time, if `zserv` is absent, the manager downloads the latest `zserv*_linux26.tgz`.
 
-If `~/bin/zserv_manager.sh` is already a different script, the installer stops. `--force` replaces it:
+If `~/bin/zserv_manager.sh` is already a different script, the installer stops. `--force` replaces it. When `MANAGER_VERSION` in the new file differs from the one that was installed, and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. The previous script stays beside the new one as `zserv_manager.sh.<old>`:
 
 ```bash
 ./zserv_manager_install.sh --force
@@ -101,7 +101,7 @@ zserv_manager.sh help
 
 `start` and `restart` return as soon as the daemon has accepted the request. Fetching a missing wad continues after that. While it does, `status` and `daemon status` print one line above the server list, for example `⏳ Downloading freedoom2.wad (FreeDoom 0.12.1)`. The line names the wad. It is gone when the fetch finishes, and the server line is then running or not running.
 
-`update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon.
+`update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, including while it is still fetching a wad, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. Installing again with a newer `MANAGER_VERSION` does the same restart.
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 

@@ -98,13 +98,26 @@ int PASCAL WinMain(HINSTANCE hinstance, HINSTANCE hprevinst, LPSTR cmdline, int 
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <signal.h>
 #include "getwad.h"
 #include "misc.h"
+
+/* Defined in getwad.c. Removes every /tmp/gw* this process created. */
+void getwad_temp_on_signal(int sig);
 
 int main(int ac, char *av[])
 {
 	int   i,n;
 	char  *wad_dir, *p, *q;
+	struct sigaction sa;
+
+	/* A stop from the manager arrives as TERM. The handler unlinks the
+	   temp files and exits. It must be in place before the first download. */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = getwad_temp_on_signal;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 
 	/* Search list is getwad.ini beside this binary, not a path baked at build. */
 	getwad_ini_beside_binary(av[0]);

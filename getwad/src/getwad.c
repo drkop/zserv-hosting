@@ -70,6 +70,17 @@
 	 */
 	static char             g_ini_buf[MAX_PATH+1];
 	static const char      *g_ini_name = g_ini_buf;
+	/*
+	 * new_tempfile() only returns a name. The file is removed on the normal
+	 * path. A signal kills the process before that remove, so the name is
+	 * also written here and unlinked from the handler. The list lives under
+	 * the temp directory, next to the gw* files it names.
+	 */
+	static const char      *g_temp_list = "/tmp/getwad-temps.lst";
+	static void temp_note(const char *path);
+	static void temp_forget(const char *path);
+	static void temp_cleanup_all(void);
+	static void temp_remove(const char *path);
 #endif
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -1382,7 +1393,7 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	f = fopen(eocd_path, "rb");
 	if (!f)
 	{
-		remove(eocd_path);
+		temp_remove(eocd_path);
 		free(eocd_path);
 		return 0;
 	}
@@ -1394,13 +1405,13 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	if (!tail || fread(tail, 1, tail_len, f) != tail_len)
 	{
 		fclose(f);
-		remove(eocd_path);
+		temp_remove(eocd_path);
 		free(eocd_path);
 		free(tail);
 		return 0;
 	}
 	fclose(f);
-	remove(eocd_path);
+	temp_remove(eocd_path);
 	free(eocd_path);
 	eocd_at = find_eocd(tail, tail_len);
 	if (eocd_at < 0)
@@ -1423,7 +1434,7 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	sprintf(range, "%lu-%lu", cd_off, cd_off + cd_size - 1);
 	if (!curl_fetch_range(url, range, cd_path, &code) || code != 206)
 	{
-		remove(cd_path);
+		temp_remove(cd_path);
 		free(cd_path);
 		return 0;
 	}
@@ -1466,12 +1477,12 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 				if (iet == INETERR_NOERROR)
 					got = install_wanted_from_zip(gwp, full) > 0;
 			}
-			remove(full);
+			temp_remove(full);
 			free(full);
 		}
 	}
 	}
-	remove(cd_path);
+	temp_remove(cd_path);
 	free(cd_path);
 	return got;
 }
@@ -1690,8 +1701,109 @@ static char *new_tempfile(void)
 	#else
 		strcpy(temp,"/tmp/gwXXXXXX");
 	#endif
-	return mktemp(temp);
+	if (mktemp(temp) == NULL || temp[0] == '\0')
+		return NULL;
+	#ifndef _WIN32
+		temp_note(temp);
+	#endif
+	return temp;
 }
+
+#ifndef _WIN32
+static void temp_note(const char *path)
+{
+	FILE *f;
+	if (!path || path[0] == '\0')
+		return;
+	f = fopen(g_temp_list, "a");
+	if (!f)
+		return;
+	fprintf(f, "%s\n", path);
+	fclose(f);
+}
+
+static void temp_forget(const char *path)
+{
+	FILE *in, *out;
+	char line[MAX_PATH+2];
+	char *tmp;
+	if (!path || path[0] == '\0')
+		return;
+	in = fopen(g_temp_list, "r");
+	if (!in)
+		return;
+	tmp = malloc(MAX_PATH+16);
+	if (!tmp)
+	{
+		fclose(in);
+		return;
+	}
+	strcpy(tmp, "/tmp/gwlistXXXXXX");
+	if (mktemp(tmp) == NULL || tmp[0] == '\0')
+	{
+		free(tmp);
+		fclose(in);
+		return;
+	}
+	out = fopen(tmp, "w");
+	if (!out)
+	{
+		free(tmp);
+		fclose(in);
+		return;
+	}
+	while (fgets(line, sizeof(line), in))
+	{
+		size_t n = strlen(line);
+		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
+			line[--n] = '\0';
+		if (strcmp(line, path) == 0)
+			continue;
+		if (line[0] == '\0')
+			continue;
+		fprintf(out, "%s\n", line);
+	}
+	fclose(in);
+	fclose(out);
+	rename(tmp, g_temp_list);
+	free(tmp);
+}
+
+static void temp_cleanup_all(void)
+{
+	FILE *f;
+	char line[MAX_PATH+2];
+	f = fopen(g_temp_list, "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f))
+	{
+		size_t n = strlen(line);
+		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
+			line[--n] = '\0';
+		if (strncmp(line, "/tmp/gw", 7) != 0)
+			continue;
+		(remove)(line);
+	}
+	fclose(f);
+	(remove)(g_temp_list);
+}
+
+void getwad_temp_on_signal(int sig)
+{
+	(void)sig;
+	temp_cleanup_all();
+	_exit(143);
+}
+
+static void temp_remove(const char *path)
+{
+	if (!path || path[0] == '\0')
+		return;
+	remove(path);
+	temp_forget(path);
+}
+#endif
 
 static void delete_hrefs(char **hrefs)
 {
@@ -2414,17 +2526,17 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		fclose(tp.f);
 		if (gwp->please_stop)
 		{
-			remove(tempname);
+			temp_remove(tempname);
 			break;
 		}
 		if (iet!=INETERR_NOERROR)
 		{
-			remove(tempname);
+			temp_remove(tempname);
 			continue;
 		}
 		if (handle_zip_or_wad(gwp,tempname,real_url))
 		{
-			remove(tempname);
+			temp_remove(tempname);
 			continue;
 		}
 		/*
@@ -2439,7 +2551,7 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		else
 		{
 			log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Ignoring it..." EOL EOL);
-			remove(tempname);
+			temp_remove(tempname);
 		}
 	}
 	delete_hrefs(hrefs);
@@ -2470,7 +2582,7 @@ static void try_page(getwad_parms *gwp, char *page_url)
 	fclose(tp.f);
 	if (iet!=INETERR_NOERROR || gwp->please_stop)
 	{
-		remove(tempname);
+		temp_remove(tempname);
 		return;
 	}
 	parse_page(gwp,tempname,real_url,0);
@@ -2588,18 +2700,18 @@ static void get_master_search_list(getwad_parms *gwp)
 		fclose(tp.f);
 		if (gwp->please_stop)
 		{
-			remove(tempname);
+			temp_remove(tempname);
 			return;
 		}
 		if (iet!=INETERR_NOERROR)
 		{
-			remove(tempname);
+			temp_remove(tempname);
 			continue;
 		}
 		if ( (f=fopen(tempname,"r")) == NULL )
 		{
 			log_out(gwp,"Cannot read temp file" EOL);
-			remove(tempname);
+			temp_remove(tempname);
 			continue;
 		}
 		nmaster = 0;
@@ -2616,7 +2728,7 @@ static void get_master_search_list(getwad_parms *gwp)
 				nmaster++;
 		}
 		fclose(f);
-		remove(tempname);
+		temp_remove(tempname);
 		if (nmaster==0) continue;
 
 		#if _WIN32
@@ -2833,16 +2945,16 @@ static void back_work(void *pv)
 					fclose(tp.f);
 					if (gwp->please_stop)
 					{
-						remove(tempname);
+						temp_remove(tempname);
 						goto GETOUT;
 					}
 					if (iet!=INETERR_NOERROR)
 					{
-						remove(tempname);
+						temp_remove(tempname);
 						continue;
 					}
 					hrefs = find_hrefs(tempname,NULL,google_ignore);
-					remove(tempname);
+					temp_remove(tempname);
 					if (!hrefs) continue;
 					for (i=0; hrefs[i]; i++)
 					{

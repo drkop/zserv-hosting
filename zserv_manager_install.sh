@@ -25,7 +25,9 @@
 #
 # Repeat runs keep an example config that already exists, and replace the
 # marked crontab block without touching other jobs. --force replaces the
-# manager in ~/bin and rebuilds or re-downloads getwad.
+# manager in ~/bin and rebuilds or re-downloads getwad. A manager whose
+# MANAGER_VERSION changed restarts a daemon that is already running. The
+# same version leaves that process alone. Server sessions stay either way.
 
 set -euo pipefail
 umask 077
@@ -227,15 +229,30 @@ place_bundled_wads() {
     done
 }
 
+# MANAGER_VERSION= from a manager script. Empty when the line is absent.
+manager_version_of() {
+    local file="$1" found=""
+    [[ -f "$file" ]] || return 1
+    found="$(grep -m1 -E '^MANAGER_VERSION=' "$file" | cut -d= -f2- | tr -d "'\"[:space:]")"
+    [[ -n "$found" ]] || return 1
+    printf '%s\n' "$found"
+}
+
 # The file written to ~/bin must be the manager, and it must parse, before it
-# replaces whatever is already there.
+# replaces whatever is already there. Prints the version that was installed
+# before this run, or "-" when there was nothing to replace. The caller restarts
+# the daemon only when that version and the new one differ.
 install_manager() {
-    local root force target tmp src
+    local root force target tmp src previous="-"
     root="$1"
     force="$2"
     target="$3"
     tmp=""
     src=""
+    if [[ -f "$target" ]]; then
+        previous="$(manager_version_of "$target" || true)"
+        [[ -n "$previous" ]] || previous="-"
+    fi
     if [[ -n "$root" && -f "${root}/${MANAGER_NAME}" ]]; then
         src="${root}/${MANAGER_NAME}"
         grep -q '^MANAGER_VERSION=' "$src" || die "${src} is not ${MANAGER_NAME}"
@@ -244,9 +261,13 @@ install_manager() {
             if [[ -f "$target" && "$force" != "--force" ]] && ! cmp -s "$src" "$target"; then
                 die "A different script is already at ${target}. Re-run with: ${INSTALLER_NAME} --force"
             fi
+            if [[ -f "$target" && "$previous" != "-" && "$previous" != "$(manager_version_of "$src")" ]]; then
+                cp -p -- "$target" "${target}.${previous}"
+            fi
             install -m 755 "$src" "$target"
         fi
         info "✅ ${MANAGER_NAME} installed at ${target}"
+        printf '%s\n' "$previous"
         return 0
     fi
 
@@ -258,16 +279,39 @@ install_manager() {
         rm -f -- "$tmp"
         die "A different script is already at ${target}. Re-run with: curl -fsSL ${LATEST_BASE}/${INSTALLER_NAME} | bash -s -- --force"
     fi
+    if [[ -f "$target" && "$previous" != "-" && "$previous" != "$(manager_version_of "$tmp")" ]]; then
+        cp -p -- "$target" "${target}.${previous}"
+    fi
     install -m 755 "$tmp" "$target"
     rm -f -- "$tmp"
     info "✅ ${MANAGER_NAME} installed at ${target}"
+    printf '%s\n' "$previous"
+}
+
+# The running daemon loaded the previous script. After a version change, stop
+# it and start the file just installed. Same version: leave the process. No
+# daemon: do not start one. Server sessions are not this process.
+restart_daemon_if_version_changed() {
+    local target="$1" previous="$2" now="" was_up=0
+    [[ "$previous" != "-" ]] || return 0
+    now="$(manager_version_of "$target" || true)"
+    [[ -n "$now" && "$now" != "$previous" ]] || return 0
+    # Recorded before stop, which removes the pid file and the socket.
+    if [[ -S "${RUNDIR}/manager.sock" || -f "${RUNDIR}/manager.pid" ]]; then
+        was_up=1
+    fi
+    (( was_up )) || return 0
+    info "🔁 Manager ${previous} → ${now}, restarting the daemon"
+    INSTALL_DIR="$INSTALL_DIR" USERBIN="$USERBIN" "$target" daemon stop || return 1
+    INSTALL_DIR="$INSTALL_DIR" USERBIN="$USERBIN" "$target" daemon start
 }
 
 install_all() {
-    local force root target
+    local force root target previous
     force="${1:-}"
     root=""
     target="${USERBIN}/${MANAGER_NAME}"
+    previous="-"
     case "$force" in
         ""|--force) ;;
         *) die "Unknown option: ${force} (expected --force)" ;;
@@ -286,7 +330,7 @@ install_all() {
     fi
 
     mkdir -p "$USERBIN" "$BINDIR" "$CFGDIR" "$WADDIR" "$LOGDIR" "$RUNDIR" "${CFGDIR}/example"
-    install_manager "$root" "$force" "$target"
+    previous="$(install_manager "$root" "$force" "$target")"
     place_templates "$root"
     place_bundled_wads "$root"
 
@@ -315,6 +359,8 @@ install_all() {
     else
         info "✅ zserv binary already present — skipping download (use 'update-zserv' to refresh it)"
     fi
+
+    restart_daemon_if_version_changed "$target" "$previous"
 
     cat <<EOF
 
