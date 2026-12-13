@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.9"
+MANAGER_VERSION="1.0.10"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -386,15 +386,22 @@ run_server() {
         tmux)
             # remain-on-exit keeps the pane after zserv (now the pane process
             # via exec) exits, so the console is still there to read.
-            # The session must not inherit fd 9. flock lives on that descriptor
-            # for the whole start pass, and a child that keeps it makes the
-            # next start, including the watchdog, report the lock as busy.
-            tmux new-session -d -s "$name" -- "$launcher" 9>&-
+            # fd 9 holds flock for the whole start pass. Close it before tmux
+            # runs. A redirect on the tmux command itself is too late when that
+            # client is the tmux server: the session already inherited 9, and
+            # the next start, including the watchdog, reports the lock as busy.
+            (
+                exec 9>&-
+                tmux new-session -d -s "$name" -- "$launcher"
+            )
             tmux set-option -t "$name" remain-on-exit on
             ;;
         screen)
             # zombie: the window stays, showing zserv's last screen, until quit.
-            screen -dmS "$name" "$launcher" 9>&-
+            (
+                exec 9>&-
+                screen -dmS "$name" "$launcher"
+            )
             screen -S "$name" -X zombie fe
             ;;
     esac
