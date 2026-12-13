@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.1"
+MANAGER_VERSION="1.1.2"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -702,16 +702,18 @@ daemon_is_running() {
 }
 
 # One request, one reply line: "<exitcode>|<text>". Timeout rather than hang
-# when the socket is stale or the daemon is wedged.
+# when the socket is stale or the daemon is wedged. The daemon answers before
+# it downloads wads, so this covers a busy daemon, not a getwad run.
+DAEMON_REPLY_TIMEOUT="${DAEMON_REPLY_TIMEOUT:-60}"
 daemon_request() {
     local line reply
     [[ -S "$DAEMON_SOCK" ]] || return 1
     line="$*"
-    reply="$(python3 - "$DAEMON_SOCK" "$line" <<'PY'
+    reply="$(python3 - "$DAEMON_SOCK" "$line" "$DAEMON_REPLY_TIMEOUT" <<'PY'
 import socket, sys
-path, line = sys.argv[1], sys.argv[2]
+path, line, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(25)
+s.settimeout(timeout)
 try:
     s.connect(path)
     s.sendall((line + "\n").encode("utf-8"))
@@ -861,15 +863,17 @@ reconcile_one() {
     return 1
 }
 
-# restart --all. A server with nostart stays out. stopped is cleared, so a
-# server the operator stopped comes back.
-restart_enabled() {
+# start --all and restart --all. nostart is the operator's own file and stays.
+# stopped is what stop wrote, and an explicit start or restart removes it.
+# force restarts a server that is already up; a plain start leaves it running.
+start_enabled() {
+    local force="${1:-}"
     local name rc=0
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
         clear_stopped "$name"
-        reconcile_one "$name" force || rc=1
+        reconcile_one "$name" "$force" || rc=1
     done < <(list_server_names)
     return "$rc"
 }
@@ -912,6 +916,17 @@ capture() {
     return "$rc"
 }
 
+# The reply fifo. Writing it here returns to the client before the rest of
+# the command runs, which is what a wad download needs: the client is not
+# waiting on getwad. A command that has not answered yet uses stdout instead.
+reply_now() {
+    if [[ -e /dev/fd/6 ]]; then
+        printf '%s\n' "$1" >&6
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 # One daemon command. Prints "<code>|<text>" for the client.
 daemon_apply() {
     local line="$1" cmd arg text rc name extra
@@ -933,11 +948,14 @@ daemon_apply() {
             ;;
         start)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
-            # --all is the watchdog form, including the old cron line. It must
-            # not clear a stop: that is the race this daemon exists to end.
-            # start <name> is the operator asking for that server, so it clears.
+            # start --all is the operator asking for every server. It clears
+            # stopped and leaves nostart alone. start <name> clears that one.
             if [[ "$arg" == "--all" ]]; then
-                :
+                while IFS= read -r name; do
+                    [[ -n "$name" ]] || continue
+                    [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
+                    clear_stopped "$name"
+                done < <(list_server_names)
             else
                 resolve_server_selector "$arg" >/dev/null || {
                     printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
@@ -945,14 +963,26 @@ daemon_apply() {
                 }
                 clear_stopped "$arg"
             fi
-            capture reconcile_all || rc=1
-            text="$CAPTURED"
+            # Answer first. Downloading a missing wad can take longer than the
+            # client waits, and the socket would look dead. fd 6 is the reply
+            # fifo; stdout of the work that follows is the daemon log.
+            reply_now "0|Fetching wads and starting"
+            if [[ "$arg" == "--all" ]]; then
+                capture start_enabled || true
+            else
+                capture reconcile_one "$arg" || true
+            fi
+            return 0
             ;;
         stop)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
             if [[ "$arg" == "--all" ]]; then
                 while IFS= read -r name; do
                     [[ -n "$name" ]] || continue
+                    # nostart is the operator's own file. stopped means a stop
+                    # command, and writing it on top of nostart would make the
+                    # next start --all look as if the operator had stopped it.
+                    [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
                     mark_stopped "$name"
                 done < <(list_server_names)
             else
@@ -968,16 +998,26 @@ daemon_apply() {
         restart)
             [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
             if [[ "$arg" == "--all" ]]; then
-                capture restart_enabled || rc=1
-                text="$CAPTURED"
+                # Clear stopped before answering. A tick that lands while the
+                # reply is in flight would otherwise stop the server again.
+                while IFS= read -r name; do
+                    [[ -n "$name" ]] || continue
+                    [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
+                    clear_stopped "$name"
+                done < <(list_server_names)
+                # Same as start --all, and a server that is already up is restarted.
+                reply_now "0|Fetching wads and restarting"
+                capture start_enabled force || true
+                return 0
             else
                 resolve_server_selector "$arg" >/dev/null || {
                     printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
                     return 0
                 }
                 clear_stopped "$arg"
-                capture reconcile_one "$arg" force || rc=1
-                text="$CAPTURED"
+                reply_now "0|Fetching wads and restarting"
+                capture reconcile_one "$arg" force || true
+                return 0
             fi
             ;;
         reload|shutdown)
@@ -1010,7 +1050,8 @@ daemon_main() {
     rm -f -- "$DAEMON_SOCK"
     printf '%s\n' "$$" >"$DAEMON_PID"
     daemon_log "daemon pid $$ listening (${SESSION_TYPE})"
-    reconcile_all || true
+    # The first reconcile waits for the socket. Doing it here downloads every
+    # missing wad before a client can connect, and daemon start looks dead.
 
     to_py="${RUNDIR}/daemon.to"
     from_py="${RUNDIR}/daemon.from"
@@ -1085,6 +1126,9 @@ PY
     while IFS= read -r req <&7; do
         if [[ "$req" == "READY" ]]; then
             daemon_log "socket ready"
+            # Clients can connect now. Bring the tree in line before the first
+            # timed tick, which is a whole interval away.
+            reconcile_all || true
             continue
         fi
         if [[ "$req" == "TICK" ]]; then
@@ -1093,7 +1137,8 @@ PY
             continue
         fi
         reply="$(daemon_apply "$req")"
-        printf '%s\n' "$reply" >&6
+        # A start or restart already wrote its reply, then kept working.
+        [[ -n "$reply" ]] && printf '%s\n' "$reply" >&6
         case "$req" in
             shutdown) break ;;
             reload)
@@ -1131,7 +1176,10 @@ daemon_start() {
         # borrows stderr: stdout of that work still has somewhere to go.
         setsid "$0" daemon run 3>>"$DAEMON_LOG" >>"$DAEMON_LOG" 2>&1 </dev/null &
     )
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    # READY is sent before the first reconcile, so this is a few ticks unless
+    # the socket itself fails to open. The cap covers a slow machine, not a
+    # wad download.
+    for i in $(seq 1 80); do
         if daemon_is_running; then
             [[ "$quiet" == "quiet" ]] || info "✅ Daemon is running"
             return 0
@@ -1291,9 +1339,9 @@ update_zserv() {
     local -a bring_back=()
     if [[ -e "$ZSERV_BIN" ]]; then
         # Remember who was actually up. stop marks every server stopped, and
-        # start --all does not clear that: it is how an operator keeps a
-        # server down. Only the ones this update stopped come back. A server
-        # with nostart, or one already stopped, stays that way.
+        # start --all clears that, so calling it here would also start servers
+        # the operator had already stopped. Only the ones this update stopped
+        # come back. A server with nostart, or one already stopped, stays down.
         local name
         while IFS= read -r name; do
             [[ -n "$name" ]] || continue
@@ -1331,7 +1379,9 @@ update_zserv() {
             clear_stopped "$name"
         done
         if ((${#bring_back[@]})); then
-            ensure_daemon_and_request start --all
+            # stopped was cleared above for these names only. reconcile starts
+            # them and leaves every other stopped or nostart server down.
+            ensure_daemon_and_request reconcile
         fi
     fi
     if [[ -n "$oldver" ]]; then
@@ -2016,11 +2066,11 @@ Commands:
   daemon restart      Stop the daemon, then start it again
   daemon status       Say whether the daemon is up, then list the servers
   start <name>        Fetch wads, then start that server if it is down
-  start --all         Start every enabled server that is not already running
+  start --all         Delete stopped, then start every server that is down
   stop <name>         Stop that server and keep the daemon from starting it
   stop --all          Stop every server and keep them down
   restart <name>      Stop that server, then start it if its wads are in place
-  restart --all       Stop running servers, then start the enabled ones
+  restart --all       Delete stopped, restart servers that are up, start the ones that are down
   status              Show each server directory and its session state
   update              Update the manager, zserv, and getwad
   update-self         Ask GitHub if the release marked latest is newer, then replace this script via a temp file
@@ -2033,7 +2083,7 @@ Commands:
 
 A server is a directory ${CFGDIR}/<name>/ containing <name>.cfg and <name>.rsp.
 Create ${CFGDIR}/<name>/nostart to keep it from starting. stop writes
-${CFGDIR}/<name>/stopped, which does the same until the next start.
+${CFGDIR}/<name>/stopped. start and restart delete that file. nostart stays.
 Names may contain letters, digits, '.', '_' and '-'.
 
 Environment (all optional):

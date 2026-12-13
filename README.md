@@ -81,7 +81,7 @@ zserv_manager.sh daemon stop            stop the daemon; server sessions stay as
 zserv_manager.sh daemon restart         stop the daemon, then start it
 zserv_manager.sh daemon status          whether the daemon is up, then each server
 zserv_manager.sh start <name>           ask the daemon to fetch wads and start that server
-zserv_manager.sh start --all            start every enabled server that is down
+zserv_manager.sh start --all            clear stopped, then start every server that is down
 zserv_manager.sh stop <name>            stop that server and leave it stopped
 zserv_manager.sh stop --all             stop every server and leave them stopped
 zserv_manager.sh restart <name>         stop that server, then start it
@@ -145,7 +145,7 @@ In the response file, `-cfg` has to name `$name.cfg`. Then:
 tmux a -t duel          # or: screen -r duel
 ```
 
-`nostart` keeps a server out of `start`, including `start --all` and the daemon. Delete the file when you want it to start. `stop` writes `stopped` in that directory, and the daemon leaves the server down until you `start` it. `start --all` does not clear `stopped`.
+`nostart` keeps a server out of `start`, including `start --all` and the daemon. Delete the file when you want it to start. `stop` writes `stopped` in that directory, and the daemon leaves the server down until you `start` it. `start <name>` and `start --all` delete `stopped` and start the server. `restart` does the same and also restarts a server that is already up. A server with `nostart` stays down either way.
 
 ```bash
 touch "$base/cfg/$name/nostart"
