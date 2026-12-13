@@ -43,7 +43,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: zserv-hosting ${{ github.ref_name }}
-          make_latest: true
+          # true would mark this release latest even when an older tag is
+          # published after a newer one. legacy keeps the highest vX.Y.Z.
+          make_latest: legacy
           body: |
             Files are published individually so zserv_manager_install.sh can fetch each one.
             The archive is the same set, packed for a manual download.
