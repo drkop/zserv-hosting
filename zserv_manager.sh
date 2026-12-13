@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.0.10"
+MANAGER_VERSION="1.1.0"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -38,6 +38,11 @@ ZSERV_BIN="${ZSERV_BIN:-${BINDIR}/zserv}"
 GETWAD_BIN="${GETWAD_BIN:-${BINDIR}/getwad}"
 MAXCRASH="${MAXCRASH:-10}"
 RESTART_DELAY="${RESTART_DELAY:-10}"
+# How often the daemon compares sessions with the config tree.
+DAEMON_INTERVAL="${DAEMON_INTERVAL:-5}"
+# A config edit is applied after it has been quiet this long, so a
+# half-written cfg is not what zserv starts on.
+CONFIG_SETTLE="${CONFIG_SETTLE:-3}"
 USERBIN="${USERBIN:-${HOME}/bin}"
 MANAGER_NAME="zserv_manager.sh"
 INSTALLER_NAME="zserv_manager_install.sh"
@@ -104,7 +109,65 @@ server_enabled() {
     local cfgdir="${CFGDIR}/${name}"
     [[ -d "$cfgdir" ]] || return 1
     [[ -e "${cfgdir}/nostart" ]] && return 1
+    [[ -e "${cfgdir}/stopped" ]] && return 1
     [[ -f "${cfgdir}/${name}.cfg" && -f "${cfgdir}/${name}.rsp" ]]
+}
+
+# Operator intent. "stopped" means a stop command, and it survives a daemon
+# restart. "nostart" is the file the operator creates by hand. Either one
+# keeps the daemon from bringing the server back.
+server_wants_down() {
+    local name="$1"
+    local cfgdir="${CFGDIR}/${name}"
+    [[ -e "${cfgdir}/nostart" || -e "${cfgdir}/stopped" ]]
+}
+
+mark_stopped() {
+    local name="$1"
+    mkdir -p "${CFGDIR}/${name}"
+    : >"${CFGDIR}/${name}/stopped"
+}
+
+clear_stopped() {
+    local name="$1"
+    rm -f -- "${CFGDIR}/${name}/stopped"
+}
+
+# cfg, rsp, and the two intent files. A change restarts that server only.
+server_fingerprint() {
+    local name="$1"
+    local cfgdir="${CFGDIR}/${name}"
+    local cfg="${cfgdir}/${name}.cfg"
+    local rsp="${cfgdir}/${name}.rsp"
+    local sum=""
+    if [[ -f "$cfg" ]]; then
+        sum+="$(checksum_file "$cfg")"
+    fi
+    sum+="|"
+    if [[ -f "$rsp" ]]; then
+        sum+="$(checksum_file "$rsp")"
+    fi
+    if [[ -e "${cfgdir}/nostart" ]]; then
+        sum+="|nostart"
+    fi
+    if [[ -e "${cfgdir}/stopped" ]]; then
+        sum+="|stopped"
+    fi
+    printf '%s\n' "$sum"
+}
+
+# Newest mtime among the files a fingerprint covers. The daemon waits until
+# this is CONFIG_SETTLE seconds old before acting on a new fingerprint.
+server_config_mtime() {
+    local name="$1"
+    local cfgdir="${CFGDIR}/${name}"
+    local newest=0 m f
+    for f in "${cfgdir}/${name}.cfg" "${cfgdir}/${name}.rsp" "${cfgdir}/nostart" "${cfgdir}/stopped"; do
+        [[ -e "$f" ]] || continue
+        m="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
+        (( m > newest )) && newest="$m"
+    done
+    printf '%s\n' "$newest"
 }
 
 detect_session_type() {
@@ -145,7 +208,7 @@ print_install_hints() {
             cat <<'EOF' >&2
    Debian family (Debian, Ubuntu, Mint, Pop, Kali):
      sudo apt-get update
-     sudo apt-get install tmux curl unzip tar binutils cron gzip util-linux iproute2
+     sudo apt-get install tmux curl unzip tar binutils cron gzip python3 util-linux iproute2
      sudo dpkg --add-architecture i386
      sudo apt-get update
      sudo apt-get install libc6-i386 libstdc++6:i386
@@ -154,14 +217,14 @@ EOF
         fedora|rhel|centos|rocky|almalinux|ol)
             cat <<'EOF' >&2
    RHEL family (Fedora, RHEL, CentOS, Rocky, Alma):
-     sudo dnf install tmux curl unzip tar binutils cronie gzip util-linux iproute
+     sudo dnf install tmux curl unzip tar binutils cronie gzip python3 util-linux iproute
      sudo dnf install glibc.i686 libstdc++.i686
 EOF
             ;;
         arch|manjaro|endeavouros|garuda)
             cat <<'EOF' >&2
    Arch family:
-     sudo pacman -S tmux curl unzip tar binutils cronie gzip util-linux iproute2
+     sudo pacman -S tmux curl unzip tar binutils cronie gzip python util-linux iproute2
    Enable [multilib] in /etc/pacman.conf, then:
      sudo pacman -S lib32-glibc lib32-gcc-libs
 EOF
@@ -169,7 +232,7 @@ EOF
         gentoo)
             cat <<'EOF' >&2
    Gentoo:
-     sudo emerge --ask app-misc/tmux net-misc/curl app-arch/unzip app-arch/tar sys-devel/binutils sys-process/cronie app-arch/gzip sys-apps/util-linux sys-apps/iproute2
+     sudo emerge --ask app-misc/tmux net-misc/curl app-arch/unzip app-arch/tar sys-devel/binutils sys-process/cronie app-arch/gzip dev-lang/python sys-apps/util-linux sys-apps/iproute2
      # ABI_X86="32 64" must be set for sys-libs/glibc and sys-devel/gcc
      sudo emerge --ask sys-libs/glibc sys-devel/gcc
 EOF
@@ -177,15 +240,15 @@ EOF
         opensuse*|sles|sled)
             cat <<'EOF' >&2
    openSUSE:
-     sudo zypper install tmux curl unzip tar binutils cron gzip util-linux iproute2
+     sudo zypper install tmux curl unzip tar binutils cron gzip python3 util-linux iproute2
      sudo zypper install glibc-32bit libstdc++6-32bit
 EOF
             ;;
         *)
             cat <<'EOF' >&2
    This distribution was not recognized. Install tmux (or screen), curl,
-   unzip, tar, strings, crontab, flock, gzip, ss, and the 32-bit glibc dynamic
-   linker. The linker must be /lib/ld-linux.so.2 afterwards.
+   unzip, tar, strings, crontab, flock, gzip, python3, ss, and the 32-bit
+   glibc dynamic linker. The linker must be /lib/ld-linux.so.2 afterwards.
 EOF
             ;;
     esac
@@ -196,7 +259,7 @@ EOF
 require_system() {
     local -a missing=()
     local tool id="(os-release not found)"
-    for tool in curl tar unzip strings crontab flock gzip install; do
+    for tool in curl tar unzip strings crontab flock gzip install python3 setsid; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if ! command -v tmux >/dev/null 2>&1 && ! command -v screen >/dev/null 2>&1; then
@@ -230,6 +293,17 @@ with_lock() {
     fi
 }
 
+# Held for the life of the daemon. A second daemon exits instead of
+# starting its own copy of every server.
+daemon_lock_acquire() {
+    local lockfile="${RUNDIR}/daemon.lock"
+    mkdir -p "$RUNDIR"
+    exec 8>"$lockfile"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 8 || return 1
+    fi
+}
+
 list_server_names() {
     local cfgdir name
     [[ -d "$CFGDIR" ]] || return 0
@@ -242,7 +316,7 @@ list_server_names() {
     shopt -u nullglob
 }
 
-session_running() {
+session_exists() {
     local name="$1"
     case "$SESSION_TYPE" in
         tmux)
@@ -250,9 +324,35 @@ session_running() {
             ;;
         screen)
             # Match the session name exactly, not as a substring.
+            # A Dead screen session still occupies the name.
             screen -ls 2>/dev/null | grep -Eq "(^|[[:space:]])${name}[[:space:]]"
             ;;
     esac
+}
+
+# The window can outlive zserv: tmux remain-on-exit and screen zombie keep
+# it so the console is still readable. That window is not a running server.
+server_process_alive() {
+    local name="$1" pane_dead pid cmd
+    case "$SESSION_TYPE" in
+        tmux)
+            session_exists "$name" || return 1
+            pane_dead="$(tmux list-panes -t "=$name" -F '#{pane_dead}' 2>/dev/null | head -n 1 || true)"
+            [[ "$pane_dead" == "0" ]]
+            ;;
+        screen)
+            session_exists "$name" || return 1
+            # screen -ls prints "<pid>.<name>". A zombie window has no zserv child.
+            pid="$(screen -ls 2>/dev/null | grep -E "(^|[[:space:]])${name}[[:space:]]" | head -n 1 | sed -n 's/^[[:space:]]*\([0-9][0-9]*\)\..*/\1/p' || true)"
+            [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+            cmd="$(ps -o comm= --ppid "$pid" 2>/dev/null | head -n 1 || true)"
+            [[ "$cmd" == "zserv" || "$cmd" == "launcher.sh" ]]
+            ;;
+    esac
+}
+
+session_running() {
+    server_process_alive "$1"
 }
 
 # The Linux zserv build is i386. Read the version embedded in the file so
@@ -307,8 +407,8 @@ echo "[\$(date '+%F %T')] Ensuring wads for \$name"
 
 # exec, not a child. The i386 zserv console attaches to the pty only when
 # zserv itself is the tmux/screen process. A shell that waits on it keeps the
-# pane and the console never shows. A crash ends the session; the next start,
-# including the ten-minute watchdog, opens a new one. That is the restart.
+# pane and the console never shows. A crash ends the process; the daemon
+# opens a new session. That is the restart.
 echo "[\$(date '+%F %T')] Starting \$name" | tee -a "\$crashlog"
 exec "\$zserv" -waddir "\$waddir" @"\$rspfile"
 EOF
@@ -386,12 +486,13 @@ run_server() {
         tmux)
             # remain-on-exit keeps the pane after zserv (now the pane process
             # via exec) exits, so the console is still there to read.
-            # fd 9 holds flock for the whole start pass. Close it before tmux
-            # runs. A redirect on the tmux command itself is too late when that
-            # client is the tmux server: the session already inherited 9, and
-            # the next start, including the watchdog, reports the lock as busy.
+            # fd 9 holds flock for a direct start pass, fd 8 for the daemon.
+            # Close both before tmux runs. A redirect on the tmux command
+            # itself is too late when that client is the tmux server: the
+            # session already inherited the lock, and the next daemon start
+            # reports it as busy.
             (
-                exec 9>&-
+                exec 8>&- 9>&-
                 tmux new-session -d -s "$name" -- "$launcher"
             )
             tmux set-option -t "$name" remain-on-exit on
@@ -399,7 +500,7 @@ run_server() {
         screen)
             # zombie: the window stays, showing zserv's last screen, until quit.
             (
-                exec 9>&-
+                exec 8>&- 9>&-
                 screen -dmS "$name" "$launcher"
             )
             screen -S "$name" -X zombie fe
@@ -495,7 +596,7 @@ stop_servers() {
     list="$(resolve_server_selector "$only")" || return 1
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
-        if session_running "$name"; then
+        if session_exists "$name"; then
             info "❎ Stopping ${name} (${SESSION_TYPE})"
             case "$SESSION_TYPE" in
                 tmux) tmux kill-session -t "=$name" ;;
@@ -522,10 +623,14 @@ status_servers() {
         found=1
         if [[ -e "${CFGDIR}/${name}/nostart" ]]; then
             status="⚪ disabled (nostart)"
+        elif [[ -e "${CFGDIR}/${name}/stopped" ]]; then
+            status="⚪ stopped"
         elif ! server_enabled "$name"; then
             status="🟡 incomplete (need ${name}.cfg and ${name}.rsp)"
         elif session_running "$name"; then
             status="🟢 running (${SESSION_TYPE})"
+        elif session_exists "$name"; then
+            status="🔴 dead session (${SESSION_TYPE})"
         else
             status="🔴 not running"
         fi
@@ -534,6 +639,479 @@ status_servers() {
     if (( found == 0 )); then
         info "  (no server directories in ${CFGDIR})"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Daemon
+#
+# One process owns every tmux/screen session. start, stop, and restart from
+# the shell are requests on its socket. The daemon applies them one at a
+# time, then keeps the tree in line with cfg/: an enabled server is up, a
+# stopped or nostart server is down, and a changed cfg or rsp restarts only
+# that server.
+# ---------------------------------------------------------------------------
+
+DAEMON_SOCK="${RUNDIR}/manager.sock"
+DAEMON_PID="${RUNDIR}/manager.pid"
+DAEMON_LOG="${LOGDIR}/daemon.log"
+declare -A DAEMON_FP=()
+declare -A DAEMON_FAILS=()
+declare -A DAEMON_NEXT=()
+declare -A DAEMON_PENDING_FP=()
+declare -A DAEMON_PENDING_SINCE=()
+
+daemon_log() {
+    mkdir -p "$LOGDIR"
+    printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$DAEMON_LOG"
+}
+
+# A live peer answers noop. A leftover socket file is not a running daemon.
+# Checked with python: bash's /dev/tcp redirection is TCP only, and a unix
+# socket path opened that way never connects.
+daemon_is_running() {
+    [[ -S "$DAEMON_SOCK" ]] || return 1
+    daemon_request noop >/dev/null 2>&1
+}
+
+# One request, one reply line: "<exitcode>|<text>". Timeout rather than hang
+# when the socket is stale or the daemon is wedged.
+daemon_request() {
+    local line reply
+    [[ -S "$DAEMON_SOCK" ]] || return 1
+    line="$*"
+    reply="$(python3 - "$DAEMON_SOCK" "$line" <<'PY'
+import socket, sys
+path, line = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(25)
+try:
+    s.connect(path)
+    s.sendall((line + "\n").encode("utf-8"))
+    data = b""
+    while b"\n" not in data and len(data) < 65536:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+sys.stdout.write(data.split(b"\n", 1)[0].decode("utf-8", "replace"))
+PY
+    )" || return 1
+    printf '%s\n' "$reply"
+}
+
+# Mutating commands go to the daemon. If it is down, this starts it and then
+# sends the command. The shell does not touch sessions itself.
+ensure_daemon_and_request() {
+    local reply code
+    if ! daemon_is_running; then
+        daemon_start quiet || return 1
+    fi
+    reply="$(daemon_request "$@")" || {
+        echo "❌ The daemon did not answer" >&2
+        return 1
+    }
+    code="${reply%%|*}"
+    reply="${reply#*|}"
+    if [[ -n "$reply" ]]; then
+        printf '%s\n' "$reply" >&2
+    fi
+    [[ "$code" == "0" ]]
+}
+
+kill_session_if_any() {
+    local name="$1"
+    session_exists "$name" || return 0
+    case "$SESSION_TYPE" in
+        tmux) tmux kill-session -t "=$name" 2>/dev/null || true ;;
+        screen) screen -S "$name" -X quit 2>/dev/null || true ;;
+    esac
+}
+
+note_start_failure() {
+    local name="$1" now fails
+    now="$(date +%s)"
+    fails="${DAEMON_FAILS[$name]:-0}"
+    fails=$((fails + 1))
+    DAEMON_FAILS["$name"]="$fails"
+    if (( fails >= MAXCRASH )); then
+        DAEMON_NEXT["$name"]=$((now + RESTART_DELAY * fails))
+        daemon_log "${name}: ${fails} start failures, backing off"
+        info "⚠️  ${name} failed to start ${fails} times; backing off"
+    fi
+}
+
+clear_start_failure() {
+    local name="$1"
+    DAEMON_FAILS["$name"]=0
+    DAEMON_NEXT["$name"]=0
+}
+
+# Bring one server to where its directory says it should be.
+# force restarts it even when the process and the fingerprint match.
+reconcile_one() {
+    local name="$1" force="${2:-}"
+    local fp now next want_down alive since mtime
+    validate_server_name "$name" || return 0
+    [[ -d "${CFGDIR}/${name}" ]] || return 0
+    now="$(date +%s)"
+    fp="$(server_fingerprint "$name")"
+    want_down=0
+    server_wants_down "$name" && want_down=1
+    if [[ ! -f "${CFGDIR}/${name}/${name}.cfg" || ! -f "${CFGDIR}/${name}/${name}.rsp" ]]; then
+        want_down=1
+    fi
+
+    if (( want_down )); then
+        if session_exists "$name"; then
+            info "🛑 ${name} should be down"
+            kill_session_if_any "$name"
+            daemon_log "stopped ${name} (disabled or stopped)"
+        fi
+        DAEMON_FP["$name"]="$fp"
+        clear_start_failure "$name"
+        unset 'DAEMON_PENDING_FP[$name]'
+        unset 'DAEMON_PENDING_SINCE[$name]'
+        return 0
+    fi
+
+    alive=0
+    session_running "$name" && alive=1
+    if (( alive )) && [[ "$force" != "force" && "${DAEMON_FP[$name]:-}" == "$fp" ]]; then
+        return 0
+    fi
+    if (( alive )) && [[ "$force" != "force" && "${DAEMON_FP[$name]:-}" != "$fp" ]]; then
+        # Wait until the edit has been quiet, so a half-written cfg is not applied.
+        if [[ "${DAEMON_PENDING_FP[$name]:-}" != "$fp" ]]; then
+            DAEMON_PENDING_FP["$name"]="$fp"
+            DAEMON_PENDING_SINCE["$name"]="$now"
+            return 0
+        fi
+        since="${DAEMON_PENDING_SINCE[$name]:-$now}"
+        mtime="$(server_config_mtime "$name")"
+        if (( now - since < CONFIG_SETTLE || now - mtime < CONFIG_SETTLE )); then
+            return 0
+        fi
+        info "♻️  ${name} config changed; restarting"
+        daemon_log "config changed, restarting ${name}"
+        force="force"
+    fi
+    unset 'DAEMON_PENDING_FP[$name]'
+    unset 'DAEMON_PENDING_SINCE[$name]'
+
+    if [[ "$force" == "force" ]] || { (( ! alive )) && session_exists "$name"; }; then
+        if session_exists "$name"; then
+            info "❎ Replacing session ${name}"
+            kill_session_if_any "$name"
+        fi
+        alive=0
+    fi
+    if (( alive )); then
+        DAEMON_FP["$name"]="$fp"
+        clear_start_failure "$name"
+        return 0
+    fi
+
+    next="${DAEMON_NEXT[$name]:-0}"
+    if (( next > now )); then
+        return 0
+    fi
+    if run_server "$name"; then
+        DAEMON_FP["$name"]="$fp"
+        clear_start_failure "$name"
+        daemon_log "started ${name}"
+        return 0
+    fi
+    note_start_failure "$name"
+    daemon_log "start failed for ${name}"
+    return 1
+}
+
+reconcile_all() {
+    local name seen=" " failed=0
+    require_session || return 1
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        seen+="${name} "
+        reconcile_one "$name" || failed=1
+    done < <(list_server_names)
+    # A removed directory does not leave its tmux session behind.
+    if [[ "${SESSION_TYPE:-}" == "tmux" ]]; then
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            validate_server_name "$name" || continue
+            case "$seen" in
+                *" ${name} "*) ;;
+                *)
+                    info "❎ ${name} has no config directory; stopping its session"
+                    kill_session_if_any "$name"
+                    ;;
+            esac
+        done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+    fi
+    return "$failed"
+}
+
+# One daemon command. Prints "<code>|<text>" for the client.
+daemon_apply() {
+    local line="$1" cmd arg text rc name extra
+    # Two fields, no globbing. A third field is a usage error, not a second server.
+    read -r cmd arg extra <<<"$line"
+    if [[ -n "${extra:-}" ]]; then
+        printf '1|one server name, or --all\n'
+        return 0
+    fi
+    text=""
+    rc=0
+    case "$cmd" in
+        noop)
+            text="ok"
+            ;;
+        reconcile)
+            text="$(reconcile_all 2>&1)" || rc=1
+            ;;
+        start)
+            [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
+            # --all is the watchdog form, including the old cron line. It must
+            # not clear a stop: that is the race this daemon exists to end.
+            # start <name> is the operator asking for that server, so it clears.
+            if [[ "$arg" == "--all" ]]; then
+                :
+            else
+                resolve_server_selector "$arg" >/dev/null || {
+                    printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
+                    return 0
+                }
+                clear_stopped "$arg"
+            fi
+            text="$(reconcile_all 2>&1)" || rc=1
+            ;;
+        stop)
+            [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
+            if [[ "$arg" == "--all" ]]; then
+                while IFS= read -r name; do
+                    [[ -n "$name" ]] || continue
+                    mark_stopped "$name"
+                done < <(list_server_names)
+            else
+                resolve_server_selector "$arg" >/dev/null || {
+                    printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
+                    return 0
+                }
+                mark_stopped "$arg"
+            fi
+            text="$(reconcile_all 2>&1)" || rc=1
+            ;;
+        restart)
+            [[ -n "$arg" ]] || { printf '1|name the server, or pass --all\n'; return 0; }
+            if [[ "$arg" == "--all" ]]; then
+                while IFS= read -r name; do
+                    [[ -n "$name" ]] || continue
+                    [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
+                    clear_stopped "$name"
+                    reconcile_one "$name" force || rc=1
+                done < <(list_server_names)
+            else
+                resolve_server_selector "$arg" >/dev/null || {
+                    printf '1|No server directory: %s/%s\n' "$CFGDIR" "$arg"
+                    return 0
+                }
+                clear_stopped "$arg"
+                text="$(reconcile_one "$arg" force 2>&1)" || rc=1
+            fi
+            ;;
+        reload|shutdown)
+            text="ok"
+            ;;
+        *)
+            rc=1
+            text="Unknown daemon command: ${cmd}"
+            ;;
+    esac
+    text="${text//$'\n'/ | }"
+    printf '%s|%s\n' "$rc" "$text"
+}
+
+# bash cannot accept() a unix socket. python3 listens. Requests arrive on one
+# fifo and replies leave on the other. "TICK" is the interval with no client,
+# which is when the tree is reconciled. Both fifos are opened read-write so
+# neither side blocks waiting for the other.
+daemon_main() {
+    local py req reply reload_after=0 to_py from_py
+    py="$(command -v python3 || true)"
+    [[ -n "$py" ]] || die "python3 is required to run the daemon socket"
+    require_layout
+    require_session
+    mkdir -p "$RUNDIR" "$LOGDIR"
+    if ! daemon_lock_acquire; then
+        daemon_log "not starting: another daemon holds ${RUNDIR}/daemon.lock"
+        echo "❌ A daemon is already running for ${INSTALL_DIR}" >&2
+        return 1
+    fi
+    rm -f -- "$DAEMON_SOCK"
+    printf '%s\n' "$$" >"$DAEMON_PID"
+    daemon_log "daemon pid $$ listening (${SESSION_TYPE})"
+    reconcile_all || true
+
+    to_py="${RUNDIR}/daemon.to"
+    from_py="${RUNDIR}/daemon.from"
+    rm -f -- "$to_py" "$from_py"
+    mkfifo "$to_py" "$from_py"
+    exec 6<>"$to_py"
+    exec 7<>"$from_py"
+    # python must not inherit fd 8: it would hold the daemon lock after we exit.
+    (
+        exec 8>&- 9>&-
+        "$py" - "$DAEMON_SOCK" "$DAEMON_INTERVAL" "$to_py" "$from_py" <<'PY'
+import os, socket, sys
+path, interval, to_py, from_py = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+# The shell opened these fifos on 6 and 7. Drop the inherited copies so this
+# process is not a second reader, and so it does not keep them after the
+# shell has exited.
+for fd in (6, 7):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+os.chmod(path, 0o600)
+srv.listen(16)
+srv.settimeout(interval)
+inp = open(to_py, "r")
+out = open(from_py, "w", buffering=1)
+out.write("READY\n")
+out.flush()
+while True:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        out.write("TICK\n")
+        out.flush()
+        if inp.readline() == "":
+            break
+        continue
+    except OSError:
+        break
+    conn.settimeout(10)
+    data = b""
+    try:
+        while b"\n" not in data and len(data) < 4096:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        line = data.split(b"\n", 1)[0].decode("utf-8", "replace")
+    except OSError:
+        conn.close()
+        continue
+    out.write(line + "\n")
+    out.flush()
+    reply = inp.readline()
+    if reply == "":
+        break
+    try:
+        conn.sendall(reply.encode("utf-8"))
+    except OSError:
+        pass
+    conn.close()
+    if line.strip() in ("shutdown", "reload"):
+        break
+PY
+    ) &
+    while IFS= read -r req <&7; do
+        if [[ "$req" == "READY" ]]; then
+            daemon_log "socket ready"
+            continue
+        fi
+        if [[ "$req" == "TICK" ]]; then
+            reconcile_all || true
+            printf '\n' >&6
+            continue
+        fi
+        reply="$(daemon_apply "$req")"
+        printf '%s\n' "$reply" >&6
+        case "$req" in
+            shutdown) break ;;
+            reload)
+                reload_after=1
+                break
+                ;;
+        esac
+    done
+    exec 6>&- 7>&-
+    wait || true
+    rm -f -- "$DAEMON_SOCK" "$DAEMON_PID" "$to_py" "$from_py"
+    daemon_log "daemon stopped"
+    if (( reload_after )); then
+        daemon_log "re-exec after update"
+        exec "$0" daemon run
+    fi
+}
+
+daemon_start() {
+    local quiet="${1:-}" i
+    mkdir -p "$RUNDIR" "$LOGDIR"
+    if daemon_is_running; then
+        [[ "$quiet" == "quiet" ]] || info "✅ Daemon is already running"
+        return 0
+    fi
+    [[ -S "$DAEMON_SOCK" ]] && rm -f -- "$DAEMON_SOCK"
+    require_layout
+    require_session
+    command -v python3 >/dev/null 2>&1 || die "python3 is required to run the daemon socket"
+    # Close the locks this shell may hold. setsid leaves the terminal.
+    # The daemon's own output is daemon.log, not the caller's tty.
+    (
+        exec 8>&- 9>&-
+        setsid "$0" daemon run >>"$DAEMON_LOG" 2>&1 </dev/null &
+    )
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        if daemon_is_running; then
+            [[ "$quiet" == "quiet" ]] || info "✅ Daemon is running"
+            return 0
+        fi
+        sleep 0.25
+    done
+    echo "❌ Daemon did not come up. See ${DAEMON_LOG}" >&2
+    return 1
+}
+
+daemon_stop() {
+    local i
+    if ! daemon_is_running; then
+        rm -f -- "$DAEMON_SOCK" "$DAEMON_PID"
+        info "ℹ️  Daemon is not running"
+        return 0
+    fi
+    daemon_request shutdown >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        daemon_is_running || break
+        sleep 0.25
+    done
+    if daemon_is_running; then
+        echo "❌ Daemon is still running" >&2
+        return 1
+    fi
+    info "✅ Daemon stopped (server sessions were left as they are)"
+}
+
+daemon_status() {
+    local pid=""
+    if daemon_is_running; then
+        [[ -f "$DAEMON_PID" ]] && pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
+        info "🟢 Daemon running${pid:+ (pid ${pid})}"
+    else
+        info "🔴 Daemon is not running"
+    fi
+    status_servers
 }
 
 # ---------------------------------------------------------------------------
@@ -559,7 +1137,7 @@ rotate_logs() {
     find "$CFGDIR" "$LOGDIR" -type f \( \
         -name 'crash.log.*.gz' -o -name 'stdout.log.*.gz' -o \
         -name 'update.log.*.gz' -o -name 'rotate.log.*.gz' -o \
-        -name 'watchdog.log.*.gz' \
+        -name 'watchdog.log.*.gz' -o -name 'daemon.log.*.gz' \
     \) -mtime +30 -delete 2>/dev/null || true
     info "✅ Log rotation complete"
 }
@@ -643,7 +1221,14 @@ update_zserv() {
     local servers_were_stopped=0 tries=0
     if [[ -e "$ZSERV_BIN" ]]; then
         info "🛑 Stopping servers before replacing zserv${oldver:+ (${oldver} → ${newver})}"
-        stop_all_servers
+        # Through the daemon when it is up, so a reconcile tick cannot start
+        # a server on the binary this function is about to replace. stopped
+        # is cleared again by the start below.
+        if daemon_is_running; then
+            ensure_daemon_and_request stop --all || die "Could not stop servers through the daemon"
+        else
+            stop_all_servers
+        fi
         servers_were_stopped=1
         while zserv_binary_busy && (( tries < 20 )); do
             sleep 0.25
@@ -664,7 +1249,7 @@ update_zserv() {
 
     if (( servers_were_stopped )); then
         info "🚀 Restarting servers"
-        start_missing_servers
+        ensure_daemon_and_request start --all
     fi
     info "✅ zserv is now ${newver}"
 }
@@ -1315,6 +1900,12 @@ update_self() {
     install -m 755 "$tmp" "$target"
     rm -f -- "$tmp"
     info "✅ zserv_manager.sh updated ${current} → ${tag#v} (previous copy kept as ${MANAGER_NAME}.${current})"
+    # The running daemon is the old script, already loaded. Ask it to re-exec
+    # the file just installed. A daemon that is not running has nothing to reload.
+    if daemon_is_running; then
+        daemon_request reload >/dev/null 2>&1 || true
+        info "🔁 Daemon reloading the installed script"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1333,10 +1924,14 @@ From a checkout, the installer sits next to this file:
   ./${INSTALLER_NAME}
 
 Commands:
+  daemon start        Run the manager as a daemon if it is not already running
+  daemon stop         Stop the daemon and leave server sessions as they are
+  daemon restart      Stop the daemon, then start it again
+  daemon status       Say whether the daemon is up, then list the servers
   start <name>        Fetch wads, then start that server if it is down
   start --all         Start every enabled server that is not already running
-  stop <name>         Stop that server session
-  stop --all          Stop every running server session
+  stop <name>         Stop that server and keep the daemon from starting it
+  stop --all          Stop every server and keep them down
   restart <name>      Stop that server, then start it if its wads are in place
   restart --all       Stop running servers, then start the enabled ones
   status              Show each server directory and its session state
@@ -1350,14 +1945,17 @@ Commands:
   help                Show this message
 
 A server is a directory ${CFGDIR}/<name>/ containing <name>.cfg and <name>.rsp.
-Create ${CFGDIR}/<name>/nostart to keep it from starting. Names may contain
-letters, digits, '.', '_' and '-'.
+Create ${CFGDIR}/<name>/nostart to keep it from starting. stop writes
+${CFGDIR}/<name>/stopped, which does the same until the next start.
+Names may contain letters, digits, '.', '_' and '-'.
 
 Environment (all optional):
   INSTALL_DIR     Root directory (default: ${INSTALL_DIR})
   USERBIN         Where the manager is installed (default: ${USERBIN})
-  MAXCRASH        Restart attempts inside one launcher (default: ${MAXCRASH})
-  RESTART_DELAY   Seconds between restarts (default: ${RESTART_DELAY})
+  MAXCRASH        Start failures before the daemon backs off (default: ${MAXCRASH})
+  RESTART_DELAY   Seconds of backoff per failure after that (default: ${RESTART_DELAY})
+  DAEMON_INTERVAL Seconds between config checks (default: ${DAEMON_INTERVAL})
+  CONFIG_SETTLE   Seconds a config edit must sit still (default: ${CONFIG_SETTLE})
   SESSION_TYPE    Force 'tmux' or 'screen' (default: tmux if present, else screen)
   ZSERV_BIN       zserv binary (default: ${ZSERV_BIN})
   GETWAD_BIN      getwad binary (default: ${GETWAD_BIN})
@@ -1368,10 +1966,14 @@ A server starts only when every -iwad, -file and optional_wads name is a
 non-empty file in ${WADDIR}.
 
 Cron, written by ${INSTALLER_NAME} for the current user:
-  @reboot          start --all
-  every 10 minutes start --all       (watchdog)
+  @reboot          daemon start
+  every 10 minutes daemon start
   Wednesday 00:00  update
   Wednesday 01:00  rotate
+
+start, stop, and restart are handled by the daemon. A daemon start while
+one is already running does nothing. The daemon watches cfg/ and restarts
+a server whose cfg or rsp changed.
 
 Examples:
   ${hint} status
@@ -1390,21 +1992,52 @@ main() {
     esac
     require_system
     case "$cmd" in
+        daemon)
+            case "${2:-}" in
+                start)
+                    [[ -z "${3:-}" ]] || die "Usage: $0 daemon start"
+                    daemon_start
+                    ;;
+                stop)
+                    [[ -z "${3:-}" ]] || die "Usage: $0 daemon stop"
+                    daemon_stop
+                    ;;
+                restart)
+                    [[ -z "${3:-}" ]] || die "Usage: $0 daemon restart"
+                    daemon_stop
+                    daemon_start
+                    ;;
+                status)
+                    [[ -z "${3:-}" ]] || die "Usage: $0 daemon status"
+                    daemon_status
+                    ;;
+                run)
+                    # Internal: the detached process. Not a user command.
+                    [[ -z "${3:-}" ]] || die "Usage: $0 daemon run"
+                    daemon_main
+                    ;;
+                *)
+                    die "Usage: $0 daemon start|stop|restart|status"
+                    ;;
+            esac
+            ;;
         start|start-all)
-            # start-all with no argument is the cron form. It means every server.
+            # start-all with no argument is the old cron form. It means every server.
+            # Both forms are requests to the daemon, which is what keeps cron and
+            # an operator from starting the same server at the same time.
             if [[ "$cmd" == "start-all" && -z "${2:-}" ]]; then
-                start_missing_servers --all
+                ensure_daemon_and_request start --all
             elif [[ "$cmd" == "start" && -n "${2:-}" && -z "${3:-}" ]]; then
-                start_missing_servers "$2"
+                ensure_daemon_and_request start "$2"
             else
                 die "Usage: $0 start <server-name> | $0 start --all"
             fi
             ;;
         stop|stop-all)
             if [[ "$cmd" == "stop-all" && -z "${2:-}" ]]; then
-                stop_servers --all
+                ensure_daemon_and_request stop --all
             elif [[ "$cmd" == "stop" && -n "${2:-}" && -z "${3:-}" ]]; then
-                stop_servers "$2"
+                ensure_daemon_and_request stop "$2"
             else
                 die "Usage: $0 stop <server-name> | $0 stop --all"
             fi
@@ -1412,11 +2045,7 @@ main() {
         restart)
             [[ -n "${2:-}" && -z "${3:-}" ]] \
                 || die "Usage: $0 restart <server-name> | $0 restart --all"
-            require_layout
-            require_session
-            stop_servers "$2"
-            sleep 1
-            start_missing_servers "$2"
+            ensure_daemon_and_request restart "$2"
             ;;
         status) status_servers ;;
         update)

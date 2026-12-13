@@ -1,6 +1,6 @@
 # zserv-hosting
 
-Runs ZDaemon servers for one user. The installer puts `zserv_manager.sh` on your `PATH`. Each server gets its own `tmux` or `screen` session, and the next check brings a dead one back. The same tool updates itself, the `zserv` binary and `getwad`, and rotates logs. The schedule lives in your crontab.
+Runs ZDaemon servers for one user. The installer puts `zserv_manager.sh` on your `PATH`. One daemon owns every server: each gets its own `tmux` or `screen` session, and the daemon brings a dead one back. `start`, `stop` and `restart` are requests to that daemon. The same tool updates itself, the `zserv` binary and `getwad`, and rotates logs. Cron keeps the daemon running.
 
 The Linux `zserv` from ZDaemon is 32-bit. On a 64-bit machine, install the i386 loader and C++ runtime yourself. When something is missing, the manager prints the install command for your distribution. The kernel option `IA32_EMULATION` is on by default.
 
@@ -8,10 +8,10 @@ Official builds: <https://www.zdaemon.org/?CMD=downloads>
 
 ## What you need
 
-bash 4 or newer, a user crontab, and:
+bash 4 or newer, python 3, a user crontab, and:
 
 ```text
-curl  tar  unzip  strings (binutils)  crontab  flock  gzip  install
+curl  tar  unzip  strings (binutils)  crontab  flock  gzip  install  python3
 tmux or screen          tmux is used when both are installed
 ss (iproute2)           checks that the server port is free
 /lib/ld-linux.so.2      the 32-bit loader
@@ -21,25 +21,25 @@ The manager checks this before it runs a command. It also checks the server's `-
 
 ```text
 Debian, Ubuntu, Mint, Pop, Kali:
-  sudo apt-get install tmux curl unzip tar binutils cron gzip util-linux iproute2
+  sudo apt-get install tmux curl unzip tar binutils cron gzip python3 util-linux iproute2
   sudo dpkg --add-architecture i386 && sudo apt-get update
   sudo apt-get install libc6-i386 libstdc++6:i386
 
 Fedora, RHEL, CentOS, Rocky, Alma:
-  sudo dnf install tmux curl unzip tar binutils cronie gzip util-linux iproute
+  sudo dnf install tmux curl unzip tar binutils cronie gzip python3 util-linux iproute
   sudo dnf install glibc.i686 libstdc++.i686
 
 Arch, with [multilib] enabled in /etc/pacman.conf:
-  sudo pacman -S tmux curl unzip tar binutils cronie gzip util-linux iproute2
+  sudo pacman -S tmux curl unzip tar binutils cronie gzip python util-linux iproute2
   sudo pacman -S lib32-glibc lib32-gcc-libs
 
 Gentoo, with ABI_X86="32 64" on glibc and gcc:
   sudo emerge --ask app-misc/tmux net-misc/curl app-arch/unzip app-arch/tar \
-    sys-devel/binutils sys-process/cronie app-arch/gzip sys-apps/util-linux \
+    sys-devel/binutils sys-process/cronie app-arch/gzip dev-lang/python sys-apps/util-linux \
     sys-apps/iproute2 sys-libs/glibc sys-devel/gcc
 
 openSUSE:
-  sudo zypper install tmux curl unzip tar binutils cron gzip util-linux iproute2
+  sudo zypper install tmux curl unzip tar binutils cron gzip python3 util-linux iproute2
   sudo zypper install glibc-32bit libstdc++6-32bit
 ```
 
@@ -76,10 +76,14 @@ curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv
 ## Commands
 
 ```text
-zserv_manager.sh start <name>           fetch wads, then start that server if it is down
+zserv_manager.sh daemon start           run the daemon, or do nothing if it is already up
+zserv_manager.sh daemon stop            stop the daemon; server sessions stay as they are
+zserv_manager.sh daemon restart         stop the daemon, then start it
+zserv_manager.sh daemon status          whether the daemon is up, then each server
+zserv_manager.sh start <name>           ask the daemon to fetch wads and start that server
 zserv_manager.sh start --all            start every enabled server that is down
-zserv_manager.sh stop <name>            stop that server session
-zserv_manager.sh stop --all             stop every server session
+zserv_manager.sh stop <name>            stop that server and leave it stopped
+zserv_manager.sh stop --all             stop every server and leave them stopped
 zserv_manager.sh restart <name>         stop that server, then start it
 zserv_manager.sh restart --all          stop, then start the enabled servers
 zserv_manager.sh status                 running, stopped, disabled, or incomplete
@@ -93,7 +97,7 @@ zserv_manager.sh rotate                 gzip logs, drop archives older than 30 d
 zserv_manager.sh help
 ```
 
-`start` locks `run/manager.lock`, so the boot job and the ten-minute check take turns instead of starting the same server twice. The second argument is the server directory, or `--all`.
+`start`, `stop` and `restart` go to the daemon over `run/manager.sock`. The daemon applies one command at a time, so a cron check and a command you type cannot start the same server twice. If the daemon is not running, the command starts it and then sends the request. `daemon start` while one is already running does nothing. The second argument of `start`, `stop` and `restart` is the server directory, or `--all`.
 
 `update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. Servers that are already running stay up.
 
@@ -112,10 +116,11 @@ zserv_manager.sh help
 │   ├── <name>.rsp        command line, passed as @<name>.rsp
 │   ├── launcher.sh       rewritten on each start
 │   ├── nostart           this file means "skip this server"
+│   ├── stopped           written by stop, cleared by start of this server
 │   └── log/crash.log
 ├── wads/                 bfg_training.wad, sounds_.wad, and your IWADs
-├── logs/                 watchdog.log, update.log, rotate.log
-└── run/manager.lock
+├── logs/                 daemon.log, update.log, rotate.log
+└── run/                  manager.sock, manager.pid, daemon.lock
 ```
 
 `INSTALL_DIR` moves the whole tree. The other paths are the variables in [Environment](#environment). A normal install leaves them all at the defaults.
@@ -140,7 +145,7 @@ In the response file, `-cfg` has to name `$name.cfg`. Then:
 tmux a -t duel          # or: screen -r duel
 ```
 
-`nostart` keeps a server out of `start`, including `start --all`, cron and boot. Delete the file when you want it to start.
+`nostart` keeps a server out of `start`, including `start --all` and the daemon. Delete the file when you want it to start. `stop` writes `stopped` in that directory, and the daemon leaves the server down until you `start` it. `start --all` does not clear `stopped`.
 
 ```bash
 touch "$base/cfg/$name/nostart"
@@ -153,7 +158,7 @@ rm ~/zserv-hosting/cfg/example/nostart
 ~/bin/zserv_manager.sh start example
 ```
 
-`start` fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays, and the next `start` opens a fresh one. `crash.log` records the start.
+`start` fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays. The daemon sees the dead pane and opens a fresh one. `crash.log` records the start. A change to `<name>.cfg` or `<name>.rsp` restarts that server once the file has sat still for a few seconds.
 
 ## Wads
 
@@ -190,14 +195,14 @@ The installer writes this block for the current user. Paths match that user.
 # BEGIN zserv-hosting
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 HOME=/home/you
-@reboot /home/you/bin/zserv_manager.sh start --all
-*/10 * * * * /home/you/bin/zserv_manager.sh start --all >> /home/you/zserv-hosting/logs/watchdog.log 2>&1
+@reboot /home/you/bin/zserv_manager.sh daemon start
+*/10 * * * * /home/you/bin/zserv_manager.sh daemon start >> /home/you/zserv-hosting/logs/daemon.log 2>&1
 0 0 * * 3 /home/you/bin/zserv_manager.sh update >> /home/you/zserv-hosting/logs/update.log 2>&1
 0 1 * * 3 /home/you/bin/zserv_manager.sh rotate >> /home/you/zserv-hosting/logs/rotate.log 2>&1
 # END zserv-hosting
 ```
 
-`PATH` and `HOME` sit inside the block so cron can find `tmux` and your home directory. `@reboot` runs when the cron daemon starts at boot, for this user. `crontab -l` shows the block. Running the installer again rewrites the block and leaves the rest of your crontab alone.
+`PATH` and `HOME` sit inside the block so cron can find `tmux` and your home directory. `@reboot` runs when the cron daemon starts at boot, for this user. The ten-minute line starts the manager daemon when it is not already running. `crontab -l` shows the block. Running the installer again rewrites the block and leaves the rest of your crontab alone. A block left by an older install is replaced by this one.
 
 `rotate` copies each log that has something in it, empties the original so a running server keeps writing to the same file, gzips the copy, and deletes archives older than 30 days.
 
@@ -211,8 +216,10 @@ HOME=/home/you
 | `ZSERV_BIN` | `$INSTALL_DIR/bin/zserv` |
 | `GETWAD_BIN` | `$INSTALL_DIR/bin/getwad` |
 | `SESSION_TYPE` | `tmux` if installed, otherwise `screen` |
-| `MAXCRASH` | `10` |
-| `RESTART_DELAY` | `10` seconds |
+| `MAXCRASH` | `10` start failures before the daemon backs off |
+| `RESTART_DELAY` | `10` seconds of backoff per failure after that |
+| `DAEMON_INTERVAL` | `5` seconds between config checks |
+| `CONFIG_SETTLE` | `3` seconds a config edit must sit still |
 | `GETWAD_REPO` | `drkop/zserv-hosting` |
 | `ZSERV_DOWNLOADS_URL` | the ZDaemon downloads page |
 
