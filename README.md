@@ -86,7 +86,7 @@ zserv_manager.sh stop <name>            stop that server and leave it stopped
 zserv_manager.sh stop --all             stop every server and leave them stopped
 zserv_manager.sh restart <name>         stop that server, then start it
 zserv_manager.sh restart --all          stop, then start the enabled servers
-zserv_manager.sh status                 running, stopped, disabled, or incomplete
+zserv_manager.sh status                 running, stopped, disabled, incomplete, or fetching wads
 zserv_manager.sh update                 manager, zserv, and getwad
 zserv_manager.sh update-self            manager only
 zserv_manager.sh update-zserv           zserv binary only
@@ -99,7 +99,9 @@ zserv_manager.sh help
 
 `start`, `stop` and `restart` go to the daemon over `run/manager.sock`. The daemon applies one command at a time, so a cron check and a command you type cannot start the same server twice. If the daemon is not running, the command starts it and then sends the request. `daemon start` while one is already running does nothing. The second argument of `start`, `stop` and `restart` is the server directory, or `--all`.
 
-`update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. Servers that are already running stay up.
+`start` and `restart` return as soon as the daemon has accepted the request. Fetching a missing wad continues after that. While it does, `status` and `daemon status` print one line above the server list, for example `⏳ Downloading freedoom2.wad (FreeDoom 0.12.1)`. The line names the wad. It is gone when the fetch finishes, and the server line is then running or not running.
+
+`update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon.
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
@@ -120,7 +122,7 @@ zserv_manager.sh help
 │   └── log/crash.log     one line when this server starts
 ├── wads/                 bfg_training.wad, sounds_.wad, and your IWADs
 ├── logs/                 daemon.log, update.log, rotate.log
-└── run/                  manager.sock, manager.pid, daemon.lock
+└── run/                  manager.sock, manager.pid, daemon.lock, activity
 ```
 
 `INSTALL_DIR` moves the whole tree. The other paths are the variables in [Environment](#environment). A normal install leaves them all at the defaults.
@@ -210,7 +212,7 @@ Each line starts with `[YYYY-MM-DD HH:MM:SS]`. A check that changed nothing writ
 
 | File | What lands there |
 | --- | --- |
-| `logs/daemon.log` | the daemon started or stopped; a server started, stopped, or restarted because its config changed; a start that keeps failing |
+| `logs/daemon.log` | the daemon started or stopped; a wad download; a server started, stopped, or restarted because its config changed; a start that keeps failing |
 | `logs/update.log` | the Wednesday `update` replaced the manager, `zserv`, or `getwad` |
 | `logs/rotate.log` | the Wednesday `rotate` gzipped a log |
 | `cfg/<name>/log/crash.log` | that server's session started |

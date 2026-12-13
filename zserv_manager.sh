@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.2"
+MANAGER_VERSION="1.1.3"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -486,11 +486,13 @@ run_server() {
     # Every name the config asks for has to be on disk before the session
     # exists. optional_wads is optional for a client, not for this server:
     # it was listed because the server is going to use it.
+    set_activity "Fetching wads for ${name}"
     ensure_wads_for "$name" || true
     if ! required_wads_ready "$name"; then
         log "❌ ${name} was not started. -iwad, -file and optional_wads are not all in ${WADDIR}."
         return 1
     fi
+    set_activity "Starting ${name}"
     require_server_port "$name"
 
     mkdir -p "${CFGDIR}/${name}/log"
@@ -634,6 +636,11 @@ stop_all_servers() {
 status_servers() {
     require_session
     [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}"
+    local doing=""
+    doing="$(activity_line || true)"
+    if [[ -n "$doing" ]]; then
+        show "⏳ ${doing}"
+    fi
     show "📊 Server status:"
     local name status found=0
     while IFS= read -r name; do
@@ -672,6 +679,8 @@ status_servers() {
 DAEMON_SOCK="${RUNDIR}/manager.sock"
 DAEMON_PID="${RUNDIR}/manager.pid"
 DAEMON_LOG="${LOGDIR}/daemon.log"
+# What the daemon is doing right now, one line. status reads it. Empty means idle.
+DAEMON_ACTIVITY="${RUNDIR}/activity"
 declare -A DAEMON_FP=()
 declare -A DAEMON_FAILS=()
 declare -A DAEMON_NEXT=()
@@ -691,6 +700,35 @@ daemon_log() {
         printf '%s\n' "$line" >>"$DAEMON_LOG"
         printf '%s\n' "$line" >&2
     fi
+}
+
+# The line status shows while a start or restart is still working. Written
+# only from the daemon. A shell command does not touch it: status would then
+# report work this process is not doing. Empty text clears the line.
+set_activity() {
+    local text="$*"
+    [[ -e /dev/fd/3 ]] || return 0
+    mkdir -p "$RUNDIR"
+    if [[ -z "$text" ]]; then
+        : >"$DAEMON_ACTIVITY"
+        return 0
+    fi
+    printf '%s\n' "$text" >"$DAEMON_ACTIVITY"
+}
+
+clear_activity() {
+    set_activity ""
+}
+
+# What status prints. A file left by a dead daemon is not current work.
+activity_line() {
+    local text=""
+    [[ -s "$DAEMON_ACTIVITY" ]] || return 0
+    daemon_is_running || return 0
+    text="$(head -n 1 "$DAEMON_ACTIVITY" 2>/dev/null || true)"
+    text="${text//$'\r'/}"
+    [[ -n "$text" ]] || return 0
+    printf '%s\n' "$text"
 }
 
 # A live peer answers noop. A leftover socket file is not a running daemon.
@@ -812,6 +850,7 @@ reconcile_one() {
         clear_start_failure "$name"
         unset 'DAEMON_PENDING_FP[$name]'
         unset 'DAEMON_PENDING_SINCE[$name]'
+        clear_activity
         return 0
     fi
 
@@ -847,6 +886,7 @@ reconcile_one() {
     if (( alive )); then
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
+        clear_activity
         return 0
     fi
 
@@ -857,9 +897,11 @@ reconcile_one() {
     if run_server "$name"; then
         DAEMON_FP["$name"]="$fp"
         clear_start_failure "$name"
+        clear_activity
         return 0
     fi
     note_start_failure "$name"
+    clear_activity
     return 1
 }
 
@@ -875,6 +917,7 @@ start_enabled() {
         clear_stopped "$name"
         reconcile_one "$name" "$force" || rc=1
     done < <(list_server_names)
+    clear_activity
     return "$rc"
 }
 
@@ -965,13 +1008,18 @@ daemon_apply() {
             fi
             # Answer first. Downloading a missing wad can take longer than the
             # client waits, and the socket would look dead. fd 6 is the reply
-            # fifo; stdout of the work that follows is the daemon log.
-            reply_now "0|Fetching wads and starting"
+            # fifo; stdout of the work that follows is the daemon log. The
+            # activity file is what status reads until this work finishes.
             if [[ "$arg" == "--all" ]]; then
+                set_activity "Fetching wads and starting"
+                reply_now "0|Fetching wads and starting"
                 capture start_enabled || true
             else
+                set_activity "Fetching wads for ${arg}"
+                reply_now "0|Fetching wads for ${arg}"
                 capture reconcile_one "$arg" || true
             fi
+            clear_activity
             return 0
             ;;
         stop)
@@ -1006,8 +1054,10 @@ daemon_apply() {
                     clear_stopped "$name"
                 done < <(list_server_names)
                 # Same as start --all, and a server that is already up is restarted.
+                set_activity "Fetching wads and restarting"
                 reply_now "0|Fetching wads and restarting"
                 capture start_enabled force || true
+                clear_activity
                 return 0
             else
                 resolve_server_selector "$arg" >/dev/null || {
@@ -1015,8 +1065,10 @@ daemon_apply() {
                     return 0
                 }
                 clear_stopped "$arg"
-                reply_now "0|Fetching wads and restarting"
+                set_activity "Fetching wads for ${arg}"
+                reply_now "0|Fetching wads for ${arg}"
                 capture reconcile_one "$arg" force || true
+                clear_activity
                 return 0
             fi
             ;;
@@ -1150,10 +1202,16 @@ PY
     exec 6>&- 7>&-
     wait || true
     rm -f -- "$DAEMON_SOCK" "$DAEMON_PID" "$to_py" "$from_py"
+    clear_activity
     daemon_log "daemon stopped"
     if (( reload_after )); then
-        daemon_log "re-exec after update"
-        exec "$0" daemon run
+        local next
+        next="$(manager_path)"
+        # The installed file is what just changed. $0 is the path this process
+        # was started from, which can be the previous copy.
+        [[ -f "$next" ]] || next="$0"
+        daemon_log "restarting daemon on ${next}"
+        exec "$next" daemon run
     fi
 }
 
@@ -1429,11 +1487,15 @@ wads_required_by() {
                 token="${token#\"}"
                 if [[ "$prev" == "-iwad" || "$prev" == "-file" ]]; then
                     raw+=("$(basename "$token")")
+                    # -file takes every following name. -iwad takes one.
                     [[ "$prev" == "-iwad" ]] && prev=""
                     continue
                 fi
                 if [[ "$token" == -file* && "$token" != "-file" ]]; then
                     raw+=("$(basename "${token#-file}")")
+                    # The name was attached to the flag. Do not also take the
+                    # next word: that is a second wad, or the same one again
+                    # when the line is "-file name".
                     prev=""
                     continue
                 fi
@@ -1668,7 +1730,8 @@ fetch_freedoom_members() {
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/freedoom.zip"
-    debug "⬇️  FreeDoom ${FREEDOOM_VERSION}"
+    set_activity "Downloading $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
+    info "⬇️  $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$FREEDOOM_URL"; then
         info "❌ FreeDoom download failed"
         for member in "${still[@]}"; do
@@ -1730,7 +1793,8 @@ fetch_blasphemer() {
     # shellcheck disable=SC2064
     trap "rm -rf -- $(printf '%q' "$tmp")" RETURN
     zip="${tmp}/blasphem.zip"
-    debug "⬇️  Blasphemer ${BLASPHEMER_VERSION}"
+    set_activity "Downloading blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
+    info "⬇️  blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL"; then
         rm -f -- "${WADDIR}/blasphem.wad.partial"
         info "❌ Blasphemer download failed"
@@ -1767,8 +1831,9 @@ fetch_wads_with_getwad() {
         done
         return 1
     fi
+    set_activity "Downloading $(printf '%s, ' "${want[@]}" | sed 's/, $//')"
     for wad in "${want[@]}"; do
-        debug "⬇️  ${wad}"
+        info "⬇️  ${wad}"
     done
     log="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX.log")"
     "$GETWAD_BIN" -d "$WADDIR" "${want[@]}" >"$log" 2>&1 || true
@@ -1819,6 +1884,7 @@ ensure_wads_for() {
     if [[ -n "$optional" ]]; then
         list="${list}"$'\n'"${optional}"
     fi
+    set_activity "Fetching wads for ${name}"
     debug "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
@@ -1878,9 +1944,14 @@ ensure_wads_for() {
         fetch_freedoom_members "${freedoom[@]}" || true
     fi
     local -a still=()
+    local seen_still=" "
     for wad in "${needed[@]+"${needed[@]}"}"; do
         is_freedoom_name "$wad" && continue
         wad_present "$wad" && continue
+        case "$seen_still" in
+            *" ${wad} "*) continue ;;
+        esac
+        seen_still+="${wad} "
         still+=("$wad")
     done
     if ((${#still[@]})); then
@@ -2012,6 +2083,7 @@ latest_manager_tag() {
 # The version is checked against GitHub before anything is downloaded. The new
 # script lands in a temp file, is checked, and only then replaces ~/bin.
 # Servers are left running: the manager is not the process they execute.
+# The daemon is restarted only when the installed version actually changes.
 update_self() {
     local target current="" tag="" remote="" tmp got=""
     target="$(manager_path)"
@@ -2033,16 +2105,41 @@ update_self() {
     [[ "$got" == "${tag#v}" ]] \
         || { rm -f -- "$tmp"; die "Downloaded script is ${got:-empty}, not ${tag#v}"; }
     bash -n "$tmp" || { rm -f -- "$tmp"; die "Downloaded script does not parse"; }
+    if [[ "$got" == "$current" ]]; then
+        rm -f -- "$tmp"
+        debug "✅ zserv_manager.sh is already up to date (${current})"
+        return 0
+    fi
     cp -p -- "$target" "${target}.${current}"
     install -m 755 "$tmp" "$target"
     rm -f -- "$tmp"
-    info "✅ zserv_manager.sh updated ${current} → ${tag#v} (previous copy kept as ${MANAGER_NAME}.${current})"
-    # The running daemon is the old script, already loaded. Ask it to re-exec
-    # the file just installed. A daemon that is not running has nothing to reload.
-    if daemon_is_running; then
-        daemon_request reload >/dev/null 2>&1 || true
-        info "🔁 Daemon reloading the installed script"
+    info "✅ zserv_manager.sh updated ${current} → ${got} (previous copy kept as ${MANAGER_NAME}.${current})"
+    restart_daemon_after_update "$current" "$got"
+}
+
+# Stop the running daemon and start the script just installed. No-op when the
+# version did not change, or when no daemon is up: the next daemon start reads
+# the new file. Server sessions are left as they are; the new daemon reconciles.
+restart_daemon_after_update() {
+    local previous="$1" now="$2" i
+    [[ -n "$previous" && -n "$now" && "$previous" != "$now" ]] || return 0
+    if ! daemon_is_running; then
+        return 0
     fi
+    info "🔁 Restarting daemon (${previous} → ${now})"
+    # reload re-execs the old process. That process still has the previous
+    # script, and $0 may not be the file just installed. Stop it, then start
+    # the installed path, which is the new version.
+    daemon_request shutdown >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+        daemon_is_running || break
+        sleep 0.25
+    done
+    if daemon_is_running; then
+        log "❌ Daemon is still running the previous script (${previous})"
+        return 1
+    fi
+    daemon_start || return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -2072,8 +2169,10 @@ Commands:
   restart <name>      Stop that server, then start it if its wads are in place
   restart --all       Delete stopped, restart servers that are up, start the ones that are down
   status              Show each server directory and its session state
+                      A start still fetching wads prints that line first
   update              Update the manager, zserv, and getwad
   update-self         Ask GitHub if the release marked latest is newer, then replace this script via a temp file
+                      Restarts the daemon when the installed version changes
   update-zserv        Download the latest linux26 zserv and replace it if newer
   update-getwad       Download a newer getwad release from GitHub when one exists
   getwads --all       Download missing wads for every server. Skip files already present. One failure does not stop the rest. Prints what to copy by hand
