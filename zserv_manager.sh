@@ -2126,11 +2126,19 @@ fetch_wads_with_getwad() {
     for wad in "${want[@]}"; do
         info "⬇️  ${wad}"
     done
-    log="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX.log")"
-    cleanup_register_file "$log"
-    "$GETWAD_BIN" -d "$WADDIR" "${want[@]}" >"$log" 2>&1 || true
-    rm -f -- "$log"
-    cleanup_forget_file "$log"
+    # Read as the lines arrive. getwad used to fill a block buffer, so nothing
+    # showed until the whole search returned. A short line is what status shows.
+    local line shown=""
+    while IFS= read -r line; do
+        line="${line//$'\r'/}"
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        info "  ${line}"
+        shown="$line"
+        if ((${#shown} > 160)); then
+            shown="${shown:0:157}..."
+        fi
+        set_activity "$shown"
+    done < <("$GETWAD_BIN" -d "$WADDIR" "${want[@]}" 2>&1 || true)
     for wad in "${want[@]}"; do
         if wad_present "$wad"; then
             info "  installed ${wad}"

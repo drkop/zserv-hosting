@@ -1092,7 +1092,9 @@ static void log_out(getwad_parms *gwp,const char *msg)
 
 #else
 
-#define log_out(a,b)    fputs((b),stdout)
+/* Line buffered. A full buffer would hide every line until the search ends,
+   and the manager would have nothing to show while a wad is downloading. */
+#define log_out(a,b)    do { fputs((b),stdout); fflush(stdout); } while (0)
 
 #endif
 
@@ -1625,6 +1627,36 @@ int WINAPI page_status(void *cookie,inet_status_type ns, int ut, int ne,
 			break;
 
 		case INETST_TRANSFERRING:
+			#ifndef _WIN32
+			/* Once a second, with the bytes so far. The first line alone left
+			   a long download looking idle. */
+			{
+				static time_t last_progress;
+				time_t now = time(NULL);
+				long got = cur_bytes;
+				/* The callback often reports 0 until the server sends a size.
+				   The file already holds the bytes. */
+				if (got<=0 && tp->f)
+				{
+					long pos = ftell(tp->f);
+					if (pos>0)
+						got = pos;
+				}
+				if (tp->first_bytes || (got>0 && now != last_progress))
+				{
+					if (tot_bytes>0)
+						sprintf(jnk,"Transferring %s (%s of %s) ..." EOL,
+							short_name(host), fmt_size(got), fmt_size(tot_bytes));
+					else if (got>0)
+						sprintf(jnk,"Transferring %s (%s) ..." EOL,
+							short_name(host), fmt_size(got));
+					else
+						sprintf(jnk,"Transferring %s ..." EOL,short_name(host));
+					last_progress = now;
+					tp->first_bytes = FALSE;
+				}
+			}
+			#else
 			if (tp->first_bytes)
 			{
 				if (tot_bytes>0)
@@ -1633,6 +1665,7 @@ int WINAPI page_status(void *cookie,inet_status_type ns, int ut, int ne,
 					sprintf(jnk,"Transferring %s ..." EOL,short_name(host));
 				tp->first_bytes = FALSE;
 			}
+			#endif
 			#if _WIN32
 			{
 				int n;
