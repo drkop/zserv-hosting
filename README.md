@@ -109,7 +109,7 @@ zserv_manager.sh help
 ⏳ starting
 ```
 
-The number after the name is that server's `-port`. A line above the list names the wad while it is actually transferring. `waiting` is a server still in the queue. `wads not found` stays until the files are in `wads/` and a later pass starts the server.
+The number after the name is that server's `-port`. A line above the list names the wad while it is actually transferring. `waiting` is a server still in the queue. `wads not found` means that server's files are not in `wads/` yet. The daemon tries that server again on a later pass, and the other servers are started in the meantime. A server that is already up stays up when the daemon is restarted.
 
 `update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, including while it is still fetching a wad, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. Installing again with a newer `MANAGER_VERSION` does the same restart.
 

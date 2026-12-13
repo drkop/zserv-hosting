@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.6"
+MANAGER_VERSION="1.1.7"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -786,9 +786,9 @@ status_servers() {
         found=1
         port="$(server_port "$name" 2>/dev/null || true)"
         note="$(server_state_of "$name" || true)"
-        if [[ "$note" == "🟢 started" ]] && session_running "$name"; then
-            status="🟢 running (${SESSION_TYPE})"
-        elif [[ "$note" == "🔴 wads not found" ]] && session_running "$name"; then
+        if session_running "$name"; then
+            # The recorded note can be from the pass that fetched the wads.
+            # A live session is the fact status should print.
             status="🟢 running (${SESSION_TYPE})"
         elif [[ -n "$note" ]]; then
             status="$note"
@@ -798,8 +798,6 @@ status_servers() {
             status="⚪ stopped"
         elif ! server_enabled "$name"; then
             status="🟡 incomplete (need ${name}.cfg and ${name}.rsp)"
-        elif session_running "$name"; then
-            status="🟢 running (${SESSION_TYPE})"
         elif session_exists "$name"; then
             status="🔴 dead session (${SESSION_TYPE})"
         else
@@ -1028,9 +1026,14 @@ note_start_failure() {
     fails="${DAEMON_FAILS[$name]:-0}"
     fails=$((fails + 1))
     DAEMON_FAILS["$name"]="$fails"
+    # The first miss waits too. A wad getwad did not find is not going to
+    # appear on the next tick, and retrying every interval is what keeps the
+    # daemon inside that one server.
     if (( fails >= MAXCRASH )); then
         DAEMON_NEXT["$name"]=$((now + RESTART_DELAY * fails))
         daemon_log "${name}: ${fails} start failures, backing off"
+    else
+        DAEMON_NEXT["$name"]=$((now + RESTART_DELAY))
     fi
 }
 
@@ -1070,6 +1073,16 @@ reconcile_one() {
     alive=0
     session_running "$name" && alive=1
     if (( alive )) && [[ "$force" != "force" && "${DAEMON_FP[$name]:-}" == "$fp" ]]; then
+        clear_server_state "$name"
+        return 0
+    fi
+    if (( alive )) && [[ "$force" != "force" && -z "${DAEMON_FP[$name]:-}" ]]; then
+        # This daemon just started and the session was already up. The empty
+        # fingerprint is not an edit. Recording it here is what keeps a daemon
+        # restart from killing and relaunching every server.
+        DAEMON_FP["$name"]="$fp"
+        clear_server_state "$name"
+        clear_start_failure "$name"
         return 0
     fi
     if (( alive )) && [[ "$force" != "force" && "${DAEMON_FP[$name]:-}" != "$fp" ]]; then
@@ -1112,6 +1125,8 @@ reconcile_one() {
         return 0
     fi
     note_start_failure "$name"
+    # The caller keeps walking the other servers. A missing wad is this name's
+    # failure, not a reason to leave the rest of the queue untouched.
     return 1
 }
 
@@ -1137,7 +1152,10 @@ start_enabled() {
     done < <(list_server_names)
     for name in "${queue[@]+"${queue[@]}"}"; do
         set_activity "Working on ${name}"
-        reconcile_one "$name" "$force" || rc=1
+        # A missing wad fails this name only. The next name is still started.
+        if ! reconcile_one "$name" "$force"; then
+            rc=1
+        fi
     done
     clear_activity
     return "$rc"
@@ -1149,7 +1167,9 @@ reconcile_all() {
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         seen+="${name} "
-        reconcile_one "$name" || failed=1
+        if ! reconcile_one "$name"; then
+            failed=1
+        fi
     done < <(list_server_names)
     # A removed directory does not leave its tmux session behind.
     if [[ "${SESSION_TYPE:-}" == "tmux" ]]; then
