@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.4"
+MANAGER_VERSION="1.1.5"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -619,17 +619,22 @@ run_server() {
     # Every name the config asks for has to be on disk before the session
     # exists. optional_wads is optional for a client, not for this server:
     # it was listed because the server is going to use it.
-    set_activity "Fetching wads for ${name}"
+    set_server_state "$name" "⏳ downloading wads"
+    set_activity "Downloading wads for ${name}"
     ensure_wads_for "$name" || true
     if ! required_wads_ready "$name"; then
+        set_server_state "$name" "🔴 wads not found"
+        set_activity ""
         log "❌ ${name} was not started. -iwad, -file and optional_wads are not all in ${WADDIR}."
         return 1
     fi
+    set_server_state "$name" "⏳ starting"
     set_activity "Starting ${name}"
     require_server_port "$name"
 
     mkdir -p "${CFGDIR}/${name}/log"
     launcher="$(write_launcher "$name")"
+    set_server_state "$name" "🟢 started"
     daemon_log "started ${name}"
 
     case "$SESSION_TYPE" in
@@ -769,17 +774,25 @@ stop_all_servers() {
 status_servers() {
     require_session
     [[ -d "$CFGDIR" ]] || die "Config directory not found: ${CFGDIR}"
-    local doing=""
+    local doing="" note=""
     doing="$(activity_line || true)"
     if [[ -n "$doing" ]]; then
         show "⏳ ${doing}"
     fi
     show "📊 Server status:"
-    local name status found=0
+    local name status found=0 port=""
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         found=1
-        if [[ -e "${CFGDIR}/${name}/nostart" ]]; then
+        port="$(server_port "$name" 2>/dev/null || true)"
+        note="$(server_state_of "$name" || true)"
+        if [[ "$note" == "🟢 started" ]] && session_running "$name"; then
+            status="🟢 running (${SESSION_TYPE})"
+        elif [[ "$note" == "🔴 wads not found" ]] && session_running "$name"; then
+            status="🟢 running (${SESSION_TYPE})"
+        elif [[ -n "$note" ]]; then
+            status="$note"
+        elif [[ -e "${CFGDIR}/${name}/nostart" ]]; then
             status="⚪ disabled (nostart)"
         elif [[ -e "${CFGDIR}/${name}/stopped" ]]; then
             status="⚪ stopped"
@@ -792,7 +805,11 @@ status_servers() {
         else
             status="🔴 not running"
         fi
-        show "  ${status}  ${name}"
+        if [[ -n "$port" ]]; then
+            show "  ${status}  ${name}  ${port}"
+        else
+            show "  ${status}  ${name}"
+        fi
     done < <(list_server_names)
     if (( found == 0 )); then
         show "  (no server directories in ${CFGDIR})"
@@ -814,6 +831,8 @@ DAEMON_PID="${RUNDIR}/manager.pid"
 DAEMON_LOG="${LOGDIR}/daemon.log"
 # What the daemon is doing right now, one line. status reads it. Empty means idle.
 DAEMON_ACTIVITY="${RUNDIR}/activity"
+# One line per server, written only by the daemon. status prints it next to the name.
+DAEMON_STATES="${RUNDIR}/states"
 declare -A DAEMON_FP=()
 declare -A DAEMON_FAILS=()
 declare -A DAEMON_NEXT=()
@@ -851,6 +870,41 @@ set_activity() {
 
 clear_activity() {
     set_activity ""
+}
+
+# One line in run/states: "<name><TAB><text>". Rewritten as a whole so a
+# half-written line is never what status reads. Only the daemon writes it.
+set_server_state() {
+    local name="$1" text="$2" tmp line cur=""
+    [[ -e /dev/fd/3 ]] || return 0
+    mkdir -p "$RUNDIR"
+    tmp="$(mktemp "${RUNDIR}/states.XXXXXX")"
+    if [[ -f "$DAEMON_STATES" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" == "$name"$'\t'* ]] && continue
+            [[ -n "$line" ]] || continue
+            printf '%s\n' "$line"
+        done <"$DAEMON_STATES" >"$tmp"
+    fi
+    if [[ -n "$text" ]]; then
+        printf '%s\t%s\n' "$name" "$text" >>"$tmp"
+    fi
+    mv -f -- "$tmp" "$DAEMON_STATES"
+}
+
+clear_server_state() {
+    set_server_state "$1" ""
+}
+
+server_state_of() {
+    local name="$1" line
+    [[ -f "$DAEMON_STATES" ]] || return 0
+    daemon_pid_alive || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "$name"$'\t'* ]] || continue
+        printf '%s\n' "${line#*$'\t'}"
+        return 0
+    done <"$DAEMON_STATES"
 }
 
 # What status prints. A file left by a dead daemon is not current work.
@@ -1061,18 +1115,30 @@ reconcile_one() {
     return 1
 }
 
-# start --all and restart --all. nostart is the operator's own file and stays.
+# start --all and restart --all. One server at a time: its wads are fetched
+# and it is started, or left as "wads not found", before the next name is
+# touched. The ones still in the queue say "waiting". nostart stays.
 # stopped is what stop wrote, and an explicit start or restart removes it.
 # force restarts a server that is already up; a plain start leaves it running.
 start_enabled() {
     local force="${1:-}"
     local name rc=0
+    local -a queue=()
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         [[ -e "${CFGDIR}/${name}/nostart" ]] && continue
         clear_stopped "$name"
-        reconcile_one "$name" "$force" || rc=1
+        if [[ "$force" != "force" ]] && session_running "$name"; then
+            clear_server_state "$name"
+            continue
+        fi
+        queue+=("$name")
+        set_server_state "$name" "⚪ waiting"
     done < <(list_server_names)
+    for name in "${queue[@]+"${queue[@]}"}"; do
+        set_activity "Working on ${name}"
+        reconcile_one "$name" "$force" || rc=1
+    done
     clear_activity
     return "$rc"
 }
@@ -1175,8 +1241,9 @@ daemon_apply() {
                 set_activity "Fetching wads for ${arg}"
                 reply_now "0|Fetching wads for ${arg}"
                 capture reconcile_one "$arg" || true
+                # One name. The line for it is done, whether it started or not.
+                clear_activity
             fi
-            clear_activity
             return 0
             ;;
         stop)
@@ -1214,7 +1281,6 @@ daemon_apply() {
                 set_activity "Fetching wads and restarting"
                 reply_now "0|Fetching wads and restarting"
                 capture start_enabled force || true
-                clear_activity
                 return 0
             else
                 resolve_server_selector "$arg" >/dev/null || {

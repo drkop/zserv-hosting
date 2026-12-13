@@ -99,7 +99,17 @@ zserv_manager.sh help
 
 `start`, `stop` and `restart` go to the daemon over `run/manager.sock`. The daemon applies one command at a time, so a cron check and a command you type cannot start the same server twice. If the daemon is not running, the command starts it and then sends the request. `daemon start` while one is already running does nothing. The second argument of `start`, `stop` and `restart` is the server directory, or `--all`.
 
-`start` and `restart` return as soon as the daemon has accepted the request. Fetching a missing wad continues after that. While it does, `status` and `daemon status` print one line above the server list, for example `⏳ Downloading freedoom2.wad (FreeDoom 0.12.1)`. The line names the wad. It is gone when the fetch finishes, and the server line is then running or not running.
+`start` and `restart` return as soon as the daemon has accepted the request. The daemon then takes servers one at a time: it fetches that server's wads, starts it or records that the wads were not found, and only then moves to the next name. `status` shows that on the server's own line:
+
+```text
+⏳ downloading wads
+🟢 running (tmux)
+🔴 wads not found
+⚪ waiting
+⏳ starting
+```
+
+The number after the name is that server's `-port`. A line above the list names the wad while it is actually transferring. `waiting` is a server still in the queue. `wads not found` stays until the files are in `wads/` and a later pass starts the server.
 
 `update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, including while it is still fetching a wad, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. Installing again with a newer `MANAGER_VERSION` does the same restart.
 
