@@ -883,13 +883,50 @@ typedef struct
 	inet_url_type         ut;
 } inet_to_curl_bridge;
 
-static int curl_status_cb(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow)
+/* How long a transfer may sit without a new byte before it is treated as
+   stuck. A slow transfer that keeps receiving is left alone, however long
+   it takes. There is no overall time limit. */
+#define STALL_SECS 30
+
+struct stall_state {
+	curl_off_t bytes;
+	time_t     moved;
+};
+
+static struct stall_state g_stall;
+
+static void stall_reset(void)
+{
+	g_stall.bytes = -1;
+	g_stall.moved = time(NULL);
+}
+
+/* 1 when nothing has arrived for STALL_SECS. The byte count moving, even
+   by one, starts the window over. */
+static int stall_check(curl_off_t now_bytes)
+{
+	time_t now = time(NULL);
+	if (now_bytes != g_stall.bytes)
+	{
+		g_stall.bytes = now_bytes;
+		g_stall.moved = now;
+		return 0;
+	}
+	return (now - g_stall.moved) >= STALL_SECS;
+}
+
+static int curl_status_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
 {
 	inet_to_curl_bridge *p = (inet_to_curl_bridge *) clientp;
-	unsigned udlnow        = (unsigned) dlnow;
-	unsigned udltotal      = (unsigned) dltotal;
+	unsigned udlnow        = (dlnow > 0) ? (unsigned) dlnow : 0;
+	unsigned udltotal      = (dltotal > 0) ? (unsigned) dltotal : 0;
 	inet_status_type    st = (udltotal==0 && udlnow==0) ? INETST_PREPARING : INETST_TRANSFERRING;
-	// 0=continue: non-zero=stop
+	(void) ultotal;
+	(void) ulnow;
+	/* 0 = continue. Non-zero stops the transfer. A stall stops it here,
+	   before the status line, so a stuck mirror is not reported as progress. */
+	if (stall_check(dlnow))
+		return 1;
 	return (p->stf(p->inet_cookie, st, p->ut, 0, p->url, udlnow, udltotal) == 0);
 }
 
@@ -900,7 +937,8 @@ static size_t curl_transfer_cb(char *ptr, size_t size, size_t nmemb, void *clien
 }
 
 static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr transf, inet_statusprocptr stf,
-                                      inet_url_type ut, char *red_url, unsigned red_url_size, void *cookie)
+                                      inet_url_type ut, char *red_url, unsigned red_url_size, void *cookie,
+                                      unsigned timeout_seconds)
 {
 	CURL                *hcurl;
 	CURLcode            res;
@@ -982,10 +1020,10 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	}
 	if (!hlist) curl_easy_setopt(hcurl, CURLOPT_HTTPHEADER, hlist);
 	curl_easy_setopt(hcurl, CURLOPT_PORT, portnum);
-	curl_easy_setopt(hcurl, CURLOPT_NOPROGRESS, 0);
-	curl_easy_setopt(hcurl, CURLOPT_VERBOSE, 0);
-	curl_easy_setopt(hcurl, CURLOPT_PROGRESSDATA, &bridge);
-	curl_easy_setopt(hcurl, CURLOPT_PROGRESSFUNCTION, curl_status_cb);
+	curl_easy_setopt(hcurl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(hcurl, CURLOPT_VERBOSE, 0L);
+	curl_easy_setopt(hcurl, CURLOPT_XFERINFODATA, &bridge);
+	curl_easy_setopt(hcurl, CURLOPT_XFERINFOFUNCTION, curl_status_cb);
 	curl_easy_setopt(hcurl, CURLOPT_WRITEDATA, &bridge);
 	curl_easy_setopt(hcurl, CURLOPT_WRITEFUNCTION, curl_transfer_cb);
 	//curl_easy_setopt(hcurl, CURLOPT_CAINFO, "./curl-ca-bundle.crt");
@@ -993,6 +1031,11 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	//curl_easy_setopt(hcurl, CURLOPT_FOLLOWLOCATION, 1); // Must be disabled for redirecting to work properly with GetWAD
 	curl_easy_setopt(hcurl, CURLOPT_MAXREDIRS, 5);
 	curl_easy_setopt(hcurl, CURLOPT_USERAGENT, "inet library");
+	/* No CURLOPT_TIMEOUT. The callback stops the transfer only when the
+	   byte count has not moved. timeout_seconds stays in the signature
+	   for the callers; it is not a deadline. */
+	(void) timeout_seconds;
+	stall_reset();
 
 
 	if (*pdoc=='\0')
@@ -1005,6 +1048,16 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 
 	res = curl_easy_perform(hcurl);
 	rc  = INETERR_NOERROR;
+	if (res == CURLE_OK)
+	{
+		curl_off_t dlsize = 0, dlhave = 0;
+		/* A mirror that closes early still reports CURLE_OK. The body is
+		   then not a zip, and the search treats the miss as "not found". */
+		if (curl_easy_getinfo(hcurl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &dlsize) == CURLE_OK
+		    && curl_easy_getinfo(hcurl, CURLINFO_SIZE_DOWNLOAD_T, &dlhave) == CURLE_OK
+		    && dlsize > 0 && dlhave >= 0 && dlhave < dlsize)
+			res = CURLE_PARTIAL_FILE;
+	}
 	if (res == CURLE_OK)
 	{
 		res = curl_easy_getinfo(hcurl, CURLINFO_RESPONSE_CODE, &resp_code);
@@ -1081,6 +1134,7 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 		case CURLE_SSL_CONNECT_ERROR:     return INETERR_NOCONNECT;
 		case CURLE_ABORTED_BY_CALLBACK:   return INETERR_CANCELED;
 		case CURLE_RECV_ERROR:            return INETERR_CANNOTREAD;
+		case CURLE_PARTIAL_FILE:          return INETERR_SHORTFILE;
 		default :                         return INETERR_CANNOTREAD;
 	}
 }
@@ -1091,10 +1145,29 @@ struct range_sink {
 	FILE *f;
 	size_t got;
 	size_t cap;
+	curl_off_t seen;
+	time_t moved;
 };
 
 /* A range probe asks for the tail or the directory, never the whole archive.
    Stop once the cap is passed so a server that ignores Range cannot fill the disk. */
+static int range_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                          curl_off_t ultotal, curl_off_t ulnow)
+{
+	struct range_sink *s = (struct range_sink *)clientp;
+	(void) dltotal;
+	(void) ultotal;
+	(void) ulnow;
+	/* Same rule as a full download: bytes moving means it is alive. */
+	if (dlnow != s->seen)
+	{
+		s->seen = dlnow;
+		s->moved = time(NULL);
+		return 0;
+	}
+	return (time(NULL) - s->moved) >= STALL_SECS;
+}
+
 static size_t range_write(char *ptr, size_t size, size_t nmemb, void *cookie)
 {
 	struct range_sink *s = (struct range_sink *)cookie;
@@ -1106,6 +1179,8 @@ static size_t range_write(char *ptr, size_t size, size_t nmemb, void *cookie)
 	if (fwrite(ptr, 1, n, s->f) != n)
 		return 0;
 	s->got += n;
+	s->seen = (curl_off_t)s->got;
+	s->moved = time(NULL);
 	return n;
 }
 
@@ -1136,8 +1211,12 @@ int curl_fetch_range(const char *url, const char *range,
 	}
 	sink.f = f;
 	sink.got = 0;
-	/* Directory records are a few dozen bytes each. Two megabytes is the
-	   same ceiling the caller uses for the directory size. */
+	sink.seen = -1;
+	sink.moved = time(NULL);
+	/* The caller asks for the tail or the directory, a few dozen kilobytes.
+	   A server that ignores Range and sends the whole archive is stopped here
+	   instead of filling the disk. The caller then treats it as a miss.
+	   A quiet connection is stopped by the progress callback, not by a clock. */
 	sink.cap = 2000000;
 	curl_easy_setopt(h, CURLOPT_URL, url);
 	curl_easy_setopt(h, CURLOPT_RANGE, range);
@@ -1147,8 +1226,9 @@ int curl_fetch_range(const char *url, const char *range,
 	curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
 	curl_easy_setopt(h, CURLOPT_USERAGENT, "inet library");
-	curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
-	curl_easy_setopt(h, CURLOPT_NOPROGRESS, 1L);
+	curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(h, CURLOPT_XFERINFODATA, &sink);
+	curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, range_progress);
 	res = curl_easy_perform(h);
 	fclose(f);
 	if (res == CURLE_OK)
@@ -1292,11 +1372,11 @@ inet_error_type inet_fetch(char *url, inet_transferprocptr transf_f,
 			//rc = http_fetch(temp_url, get_hdrs, transf_f, status_f, ut, red_url,
 			//                sizeof(red_url), host, use_cookies, referer,
 			//                cookie, &tc);
-			rc = curl_net_fetch(temp_url, transf_f, status_f, ut, red_url, sizeof(red_url), cookie);
+			rc = curl_net_fetch(temp_url, transf_f, status_f, ut, red_url, sizeof(red_url), cookie, timeout_seconds);
 		else if (IS_FTP_URL(temp_url))
 			rc = ftp_fetch(temp_url,transf_f,status_f,ut,cookie,&tc);
 		else if (IS_HTTPS_URL(temp_url))
-			rc = curl_net_fetch(temp_url, transf_f, status_f, ut, red_url, sizeof(red_url), cookie);
+			rc = curl_net_fetch(temp_url, transf_f, status_f, ut, red_url, sizeof(red_url), cookie, timeout_seconds);
 
 		if (rc != INETERR_REDIRECTED)
 			break;

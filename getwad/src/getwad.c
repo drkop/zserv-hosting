@@ -95,7 +95,9 @@
 #include "misc.h"
 #define MAX_WADNAME     63
 #define MAX_PREDEF      100
-#define TIMEOUT_SECS    60
+/* Passed to inet_fetch, which no longer treats it as a deadline. A transfer
+   ends when its byte count stops moving, not when a clock runs out. */
+#define TRANSFER_LIMIT  0
 #define MAX_HREFS       8191
 #define MAX_HREF_SIZE   1023
 #define IS_HTTP_URL(u)  (!memcmp(u,"http://",7))
@@ -158,23 +160,29 @@ static const char   *g_server_search = NULL;
 /*
  * Used only when the master list cannot be fetched.
  * rarefiles.com was removed here: the domain was sold and no longer serves wads.
- * monkey.zdaemon.org is not in the published master list, so it is kept as an
- * extra page and added again after a master refresh (see below).
+ * monkey.zdaemon.org is not in the published master list. It is kept as an
+ * extra page and written back after a master refresh.
  */
 static char *suggested[] = {
-	"http://downloads.zdaemon.org/wads/",
-	"http://duinj.af-domains.net/wads/",
-	"http://duinj.af-domains.net/downloads/tns/tns_wads/",
-	"http://doom.dogsoft.net/getwad.php?search=%s",
-	"http://lap.zdaemon.org/",
+	"https://downloads.zdaemon.org/wads/",
+	"https://duinj.af-domains.net/?RCMD=WBROWSE",
+	"https://duinj.af-domains.net/?RCMD=DBROWSE&drc=tns/tns_wads",
+	"https://lap.zdaemon.org/",
 	"https://monkey.zdaemon.org/wads/",
 	"https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%s",
+	"https://iddqd.ru/levels?file=%s",
 	NULL };
 
 static char *master_pages[] = {
-	"http://getwad.zdaemon.org/master/",
-	"http://zdaemon.org/getwad/",
+	"https://getwad.zdaemon.org/master/",
+	"https://zdaemon.org/getwad/",
 	NULL };
+
+/* %s is replaced with the file name. Empty until read_params fills it from
+   google_url. The built-in line is used when the ini does not name one. */
+static char google_url[MAX_HREF_SIZE+1];
+static const char *google_url_default =
+	"https://www.google.com/search?q=%s&gbv=1";
 
 
 static const char *short_name(const char *url)
@@ -632,6 +640,12 @@ static int read_params(const char *force_wad_dir, BOOL fetching)
 			}
 		}
 	}
+
+	GetPrivateProfileString(g_ini_section,"google_url",google_url_default,google_url,MAX_HREF_SIZE,g_ini_name);
+	ltrim(google_url);
+	rtrim(google_url);
+	if (!strstr(google_url,"%s"))
+		strcpymax(google_url,google_url_default,MAX_HREF_SIZE);
 
 	GetPrivateProfileString(g_ini_section,"wad_dir","",wad_dir,MAX_PATH-1,g_ini_name);
 	ltrim(wad_dir);
@@ -1372,7 +1386,10 @@ static long find_eocd(const unsigned char *tail, unsigned long len)
 	return -1;
 }
 
-static int probe_zip_directory(getwad_parms *gwp, const char *url)
+/* 1 when the zip's directory names a file still on the wanted list.
+   The body is not downloaded here. 0 when the server will not serve the
+   directory, or the directory names nothing we still need. */
+static int zip_directory_lists_wanted(const char *url)
 {
 	char *eocd_path, *cd_path, range[64];
 	long  code = 0;
@@ -1380,7 +1397,7 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	FILE *f;
 	unsigned long cd_size, cd_off, tail_len = 0;
 	long eocd_at;
-	int got = 0;
+	int holds = 0;
 
 	eocd_path = new_tempfile();
 	if (!eocd_path)
@@ -1440,14 +1457,12 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 		free(cd_path);
 		return 0;
 	}
-	/* The range is only the directory: names, not file bytes. A hit means
-	   the full archive is worth one download. install_wanted_from_zip then
-	   extracts every still-wanted member. */
+	/* Names only. The caller downloads the archive once it knows a wanted
+	   file is in there, and that download is the one with a progress line. */
 	{
 		unsigned char *blob;
 		unsigned long blen;
 		FILE *cf = fopen(cd_path, "rb");
-		int holds = 0;
 		if (cf)
 		{
 			fseek(cf, 0, SEEK_END);
@@ -1459,34 +1474,10 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 			free(blob);
 			fclose(cf);
 		}
-		if (holds > 0)
-	{
-		char *full;
-		transfer_parms tp;
-		inet_error_type iet;
-		char real_url[4096];
-		log_out(gwp, "CENTRAL DIRECTORY LISTS WANTED FILES" EOL);
-		full = new_tempfile();
-		if (full)
-		{
-			full = strdup(full);
-			tp.first_bytes = TRUE;
-			tp.gwp = gwp;
-			if ( (tp.f=fopen(full, WRITEBIN)) != NULL )
-			{
-				iet = inet_fetch((char *)url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TIMEOUT_SECS, real_url);
-				fclose(tp.f);
-				if (iet == INETERR_NOERROR)
-					got = install_wanted_from_zip(gwp, full) > 0;
-			}
-			temp_remove(full);
-			free(full);
-		}
-	}
 	}
 	temp_remove(cd_path);
 	free(cd_path);
-	return got;
+	return holds > 0;
 }
 
 static int current_still_wanted(void)
@@ -1935,6 +1926,21 @@ static char **find_hrefs(const char *fname, const char *base_url, const char *to
 			combine_url(base_url,temp,combined,sizeof(combined));
 		else
 			strcpy(combined,temp);
+
+		/* iddqd.ru wraps the file as download?idclick=<real url>. The wrapper
+		   is a page. The value is the zip itself. */
+		{
+			char *idclick = strstr(combined, "idclick=");
+			if (idclick)
+			{
+				char *real = idclick + 8;
+				char *amp = strchr(real, '&');
+				if (amp)
+					*amp = '\0';
+				if (IS_HTTP_URL(real) || IS_HTTPS_URL(real) || IS_FTP_URL(real))
+					memmove(combined, real, strlen(real)+1);
+			}
+		}
 
 		if (!IS_HTTP_URL(combined) && !IS_HTTPS_URL(combined) && !IS_FTP_URL(combined))
 			continue;
@@ -2518,22 +2524,10 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
 			continue;
 
-		/* A zip link is checked by its tail first. Servers that answer 206
-		   reveal the directory without the body. A match installs every
-		   wanted member from one full download. A server that does not do
-		   ranges is skipped here and still eligible for the name match. */
-		{
-			const char *hu = hrefs[i];
-			int hn = (int)strlen(hu);
-			if (hn >= 4 && !lstrcmpi(hu+hn-4, ".zip") && probe_zip_directory(gwp, hu))
-			{
-				if (!current_still_wanted())
-				{
-					gwp->success = TRUE;
-					break;
-				}
-			}
-		}
+		/* Download a link whose name is one of the files we asked for.
+		   A big index has hundreds of other zips. Reading each directory
+		   to see what is inside holds the search on that one page, so a
+		   differently named archive is left alone. */
 		found = 0;
 		for (j=0; tgt[j]; j++)
 		{
@@ -2555,7 +2549,7 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 			continue;
 		}
 		SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-		iet = inet_fetch(hrefs[i],page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TIMEOUT_SECS,real_url);
+		iet = inet_fetch(hrefs[i],page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url);
 		fclose(tp.f);
 		if (gwp->please_stop)
 		{
@@ -2611,7 +2605,7 @@ static void try_page(getwad_parms *gwp, char *page_url)
 		return;
 	}
 	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-	iet = inet_fetch(page_url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TIMEOUT_SECS, real_url);
+	iet = inet_fetch(page_url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, real_url);
 	fclose(tp.f);
 	if (iet!=INETERR_NOERROR || gwp->please_stop)
 	{
@@ -2729,7 +2723,7 @@ static void get_master_search_list(getwad_parms *gwp)
 			continue;
 		}
 		SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-		iet = inet_fetch(master_pages[i], page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TIMEOUT_SECS, NULL);
+		iet = inet_fetch(master_pages[i], page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, NULL);
 		fclose(tp.f);
 		if (gwp->please_stop)
 		{
@@ -2752,9 +2746,26 @@ static void get_master_search_list(getwad_parms *gwp)
 		{
 			n = (int) strlen(buf);
 			if (n>0 && buf[n-1]=='\n')
-				buf[n-1] = '\0';
+				buf[--n] = '\0';
 			if (!url_ok(buf))
 				continue;
+			/* The published list is still the old http paths. The directories
+			   moved. Store the page that actually lists the files. */
+			if (!strcmp(buf,"http://downloads.zdaemon.org/wads/") || !strcmp(buf,"https://downloads.zdaemon.org/wads/"))
+				strcpy(buf,"https://downloads.zdaemon.org/wads/");
+			else if (!strcmp(buf,"http://duinj.af-domains.net/wads/") || !strcmp(buf,"https://duinj.af-domains.net/wads/"))
+				strcpy(buf,"https://duinj.af-domains.net/?RCMD=WBROWSE");
+			else if (!strcmp(buf,"http://duinj.af-domains.net/downloads/tns/tns_wads/") || !strcmp(buf,"https://duinj.af-domains.net/downloads/tns/tns_wads/"))
+				strcpy(buf,"https://duinj.af-domains.net/?RCMD=DBROWSE&drc=tns/tns_wads");
+			else if (!strcmp(buf,"http://lap.zdaemon.org/") || !strcmp(buf,"https://lap.zdaemon.org/"))
+				strcpy(buf,"https://lap.zdaemon.org/");
+			else if (!strncmp(buf,"http://doom.dogsoft.net/",23) || !strncmp(buf,"https://doom.dogsoft.net/",24))
+				continue;
+			else if (!strncmp(buf,"http://",7) && n+1 < (int)sizeof(buf)-1)
+			{
+				memmove(buf+8, buf+7, (size_t)n-7+1);
+				memcpy(buf,"https://",8);
+			}
 			if (nmaster>=MAX_PREDEF)
 				break;
 			if ( (master[nmaster]=strdup(buf)) != NULL )
@@ -2800,16 +2811,16 @@ static void get_master_search_list(getwad_parms *gwp)
 				fprintf(f,"wad_dir=%s\n",wad_dir);
 				fprintf(f,"use_google=%d\n",use_google);
 				fprintf(f,"enable_ftp=%d\n",enable_ftp);
+				fprintf(f,"google_url=%s\n",google_url);
 				fprintf(f,"nmaster=%d\n",nmaster);
 				for (j=0; j<nmaster; j++)
 					fprintf(f,"master%03d=%s\n",j,master[j]);
-				/*
-				 * The published master list does not name monkey.zdaemon.org.
-				 * Keep it as an extra page or the refresh just above drops it.
-				 */
-				fprintf(f,"nextra=2\n");
+				/* The published master list does not name these. A refresh
+				   would drop them, so they are written back here. */
+				fprintf(f,"nextra=3\n");
 				fprintf(f,"extra000=https://monkey.zdaemon.org/wads/\n");
 				fprintf(f,"extra001=https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%%s\n");
+				fprintf(f,"extra002=https://iddqd.ru/levels?file=%%s\n");
 				fclose(f);
 			}
 		}
@@ -2829,7 +2840,7 @@ static void back_work(void *pv)
 	char              *tempname,**hrefs, **spages;
 	const char        *tgt[REQ_TYPECOUNT];
 	char              search_page[MAX_HREF_SIZE+MAX_WADNAME+1+16], temp_spage[MAX_HREF_SIZE+MAX_WADNAME+1+16];
-	static const char *google_page     = "http://www.google.com/search?num=100&hl=en&ie=ISO-8859-1&q=%s";
+	const char *google_page = google_url[0] ? google_url : google_url_default;
 	static const char *google_ignore[] = { ".google.com/", "/search?q=cache:", NULL };
 
 	gwp = (getwad_parms *) pv;
@@ -2856,6 +2867,11 @@ static void back_work(void *pv)
 
 			if (target_type==REQ_WAD && !current_still_wanted())
 			{
+				/* An earlier archive already held this name. Say so here,
+				   the same way a search that installs it says so. */
+				log_out(gwp, "INSTALLED ");
+				log_out(gwp, target_wadname);
+				log_out(gwp, EOL);
 				gwp->success = TRUE;
 				nwads++;
 				nsuccess++;
@@ -2974,7 +2990,7 @@ static void back_work(void *pv)
 						goto GETOUT;
 					}
 					SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-					iet = inet_fetch(search_page,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TIMEOUT_SECS,NULL);
+					iet = inet_fetch(search_page,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,NULL);
 					fclose(tp.f);
 					if (gwp->please_stop)
 					{
@@ -3011,7 +3027,11 @@ static void back_work(void *pv)
 			if (gwp->please_stop)
 				break;
 			else if (!gwp->success)
-				log_out(gwp,"NOT FOUND" EOL);
+			{
+				log_out(gwp, "NOT FOUND ");
+				log_out(gwp, target_name(target_type));
+				log_out(gwp, EOL);
+			}
 			log_out(gwp,EOL);
 		}
 	}

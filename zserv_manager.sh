@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.7"
+MANAGER_VERSION="1.1.13"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -1624,7 +1624,7 @@ rotate_logs() {
 latest_zserv_url() {
     local page url
     page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$page" "$ZSERV_DOWNLOADS_URL"; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$page" "$ZSERV_DOWNLOADS_URL"; then
         rm -f -- "$page"
         return 1
     fi
@@ -1672,7 +1672,7 @@ update_zserv() {
 
     archive="${tmpdir}/zserv.tgz"
     debug "⬇️  zserv"
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$archive" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$archive" "$url" \
         || die "Download failed: ${url}"
     mkdir -p "${tmpdir}/unpacked"
     tar -xzf "$archive" -C "${tmpdir}/unpacked" --strip-components=1 \
@@ -2030,7 +2030,7 @@ fetch_freedoom_members() {
     zip="${tmp}/freedoom.zip"
     set_activity "Downloading $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
     info "⬇️  $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$FREEDOOM_URL"; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$zip" "$FREEDOOM_URL"; then
         info "❌ FreeDoom download failed"
         for member in "${still[@]}"; do
             manual_add "$member" "FreeDoom download failed"
@@ -2099,7 +2099,7 @@ fetch_blasphemer() {
     zip="${tmp}/blasphem.zip"
     set_activity "Downloading blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     info "⬇️  blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$zip" "$BLASPHEMER_URL"; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$zip" "$BLASPHEMER_URL"; then
         rm -f -- "${WADDIR}/blasphem.wad.partial"
         cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
         info "❌ Blasphemer download failed"
@@ -2148,6 +2148,8 @@ fetch_wads_with_getwad() {
     done
     # Read as the lines arrive. getwad used to fill a block buffer, so nothing
     # showed until the whole search returned. A short line is what status shows.
+    # INSTALLED <name> and NOT FOUND <name> are getwad's report. The summary
+    # below is the files on disk, which is what a server can actually start on.
     local line shown=""
     while IFS= read -r line; do
         line="${line//$'\r'/}"
@@ -2306,7 +2308,7 @@ latest_getwad_release() {
     local page tag ver url
     need_cmd curl
     page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
         -H "Accept: application/vnd.github+json" \
         -o "$page" "${GETWAD_API}/latest"; then
         rm -f -- "$page"
@@ -2318,7 +2320,7 @@ latest_getwad_release() {
     [[ "$tag" =~ ^v[0-9]+([.][0-9]+)*$ ]] || return 1
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.version"
     page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$page" "$url"; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$page" "$url"; then
         rm -f -- "$page"
         return 1
     fi
@@ -2351,11 +2353,11 @@ update_getwad() {
     cleanup_register_dir "$tmp"
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
     debug "⬇️  getwad ${latest} (${tag})"
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}/getwad" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
     url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.ini"
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "${tmp}/getwad.ini" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad.ini" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad.ini" ]] || die "Downloaded getwad.ini is empty"
     install -m 755 "${tmp}/getwad" "$GETWAD_BIN"
@@ -2389,7 +2391,7 @@ latest_manager_tag() {
     local page tag
     need_cmd curl
     page="$(mktemp)"
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
         -H "Accept: application/vnd.github+json" \
         "${GETWAD_API}/latest" -o "$page" || { rm -f -- "$page"; return 1; }
     tag="$(grep -m1 -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' "$page" \
@@ -2420,7 +2422,7 @@ update_self() {
     cleanup_register_file "$tmp"
     remote="${LATEST_BASE}/${MANAGER_NAME}"
     debug "⬇️  ${MANAGER_NAME} (${tag})"
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$tmp" "$remote" \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$tmp" "$remote" \
         || { rm -f -- "$tmp"; die "Could not download ${remote}"; }
     got="$(manager_version_of "$tmp" || true)"
     [[ "$got" == "${tag#v}" ]] \

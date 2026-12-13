@@ -81,7 +81,7 @@ fetch() {
     url="${LATEST_BASE}/${name}"
     info "⬇️  ${name}"
     # -s: no progress meter. The line above is the only trace of this download.
-    curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "$dest" "$url" \
+    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$dest" "$url" \
         || die "Could not download ${name} from ${url}"
     [[ -s "$dest" ]] || die "Downloaded ${name} is empty"
 }

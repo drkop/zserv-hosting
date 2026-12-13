@@ -119,6 +119,10 @@ int main(int ac, char *av[])
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
 
+	/* A pipe is block buffered. The manager reads one line at a time, so a
+	   progress line has to leave before the next mirror is tried. */
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
 	/* Search list is getwad.ini beside this binary, not a path baked at build. */
 	getwad_ini_beside_binary(av[0]);
 	wad_dir = NULL;
