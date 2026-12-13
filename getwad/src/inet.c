@@ -1085,6 +1085,84 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	}
 }
 
+struct curl_slist;
+
+struct range_sink {
+	FILE *f;
+	size_t got;
+	size_t cap;
+};
+
+/* A range probe asks for the tail or the directory, never the whole archive.
+   Stop once the cap is passed so a server that ignores Range cannot fill the disk. */
+static size_t range_write(char *ptr, size_t size, size_t nmemb, void *cookie)
+{
+	struct range_sink *s = (struct range_sink *)cookie;
+	size_t n = size * nmemb;
+	if (n == 0)
+		return 0;
+	if (s->got + n > s->cap)
+		return 0;
+	if (fwrite(ptr, 1, n, s->f) != n)
+		return 0;
+	s->got += n;
+	return n;
+}
+
+/*
+ * Fetch one byte range. HTTP 206 means the server honoured it. HTTP 200 means
+ * the server ignored Range and sent the whole body; that is not a directory
+ * and the caller must not treat the file as one. Any other answer, including
+ * a server that no longer accepts ranges, is a miss. Nothing here names a host.
+ */
+int curl_fetch_range(const char *url, const char *range,
+                             const char *outpath, long *http_code)
+{
+	CURL *h;
+	CURLcode res;
+	FILE *f;
+	long code = 0;
+	struct range_sink sink;
+
+	*http_code = 0;
+	h = curl_easy_init();
+	if (!h)
+		return 0;
+	f = fopen(outpath, "wb");
+	if (!f)
+	{
+		curl_easy_cleanup(h);
+		return 0;
+	}
+	sink.f = f;
+	sink.got = 0;
+	/* Directory records are a few dozen bytes each. Two megabytes is the
+	   same ceiling the caller uses for the directory size. */
+	sink.cap = 2000000;
+	curl_easy_setopt(h, CURLOPT_URL, url);
+	curl_easy_setopt(h, CURLOPT_RANGE, range);
+	curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, range_write);
+	curl_easy_setopt(h, CURLOPT_WRITEDATA, &sink);
+	curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
+	curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
+	curl_easy_setopt(h, CURLOPT_USERAGENT, "inet library");
+	curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
+	curl_easy_setopt(h, CURLOPT_NOPROGRESS, 1L);
+	res = curl_easy_perform(h);
+	fclose(f);
+	if (res == CURLE_OK)
+		curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+	curl_easy_cleanup(h);
+	*http_code = code;
+	if (res != CURLE_OK || code != 206)
+	{
+		remove(outpath);
+		return 0;
+	}
+	return 1;
+}
+
 static THREAD_RETURN_TYPE timeout_watch(void *pv)
 {
 	time_t            t,t0;

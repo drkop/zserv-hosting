@@ -157,6 +157,7 @@ static char *suggested[] = {
 	"http://doom.dogsoft.net/getwad.php?search=%s",
 	"http://lap.zdaemon.org/",
 	"https://monkey.zdaemon.org/wads/",
+	"https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%s",
 	NULL };
 
 static char *master_pages[] = {
@@ -376,6 +377,10 @@ static void combine_url(const char *base_url,const char *rel_url,char *outbuf,un
 	int   n;
 	char  *p;
 
+	/* "./file.zip" is the same file as "file.zip". Leaving the dot makes the
+	   joined URL end in "/./file.zip", which is not a match for "file.zip". */
+	if (rel_url[0]=='.' && rel_url[1]=='/')
+		rel_url += 2;
 	strcpymax(outbuf,rel_url,bufsz);
 	if (IS_HTTP_URL(rel_url) || IS_HTTPS_URL(rel_url) || IS_FTP_URL(rel_url))
 		return;
@@ -517,6 +522,17 @@ static BOOL add_check2(const char *url)
 	return TRUE;
 }
 
+/*
+ * Names still wanted from this invocation, besides the one currently
+ * searched. A zip found for one of them can hold the others. Extensions
+ * come from the install_ext setting (default ".wad"). pk3 is not in it.
+ */
+#define MAX_WANTED 64
+static char wanted_name[MAX_WANTED][MAX_WADNAME+1];
+static int  wanted_count;
+static char install_ext[8][8];
+static int  install_ext_count;
+
 static int read_params(const char *force_wad_dir, BOOL fetching)
 {
 	int   i,n;
@@ -528,6 +544,27 @@ static int read_params(const char *force_wad_dir, BOOL fetching)
 		free(extras[i]);
 
 	use_google = GetPrivateProfileInt(g_ini_section,"use_google",1,g_ini_name);
+	{
+		char extbuf[128];
+		char *ep, *tok;
+		GetPrivateProfileString(g_ini_section,"install_ext",".wad",extbuf,sizeof(extbuf)-1,g_ini_name);
+		install_ext_count = 0;
+		ep = extbuf;
+		while (install_ext_count < 8 && (tok = strtok(ep, " \t,")) != NULL)
+		{
+			ep = NULL;
+			if (tok[0] != '.')
+				continue;
+			strcpymax(install_ext[install_ext_count], tok, 8);
+			AnsiLower(install_ext[install_ext_count]);
+			install_ext_count++;
+		}
+		if (install_ext_count == 0)
+		{
+			strcpy(install_ext[0], ".wad");
+			install_ext_count = 1;
+		}
+	}
 	enable_ftp = GetPrivateProfileInt(g_ini_section,"enable_ftp",1,g_ini_name);
 
 	npredef = nextras = 0;
@@ -1136,6 +1173,344 @@ static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
 	return TRUE;
 }
 
+static void set_default_install_ext(void)
+{
+	strcpy(install_ext[0], ".wad");
+	install_ext_count = 1;
+}
+
+static int extension_allowed(const char *leaf)
+{
+	int i, n, e;
+	n = (int) strlen(leaf);
+	for (i=0; i<install_ext_count; i++)
+	{
+		e = (int) strlen(install_ext[i]);
+		if (e>0 && n>=e && !lstrcmpi(leaf+n-e, install_ext[i]))
+			return 1;
+	}
+	return 0;
+}
+
+static void remember_wanted(const char *args)
+{
+	char *copy, *p, *name;
+	int i;
+
+	wanted_count = 0;
+	if (!args || !*args)
+		return;
+	if ( (copy=strdup(args)) == NULL )
+		return;
+	p = copy;
+	while (wanted_count < MAX_WANTED && (p=get_arg(p,&name)) && name && *name)
+	{
+		for (i=0; i<wanted_count; i++)
+			if (!lstrcmpi(wanted_name[i], name))
+				break;
+		if (i==wanted_count && extension_allowed(name))
+		{
+			strcpymax(wanted_name[wanted_count], name, MAX_WADNAME);
+			AnsiLower(wanted_name[wanted_count]);
+			wanted_count++;
+		}
+	}
+	free(copy);
+}
+
+static int wanted_index(const char *leaf)
+{
+	int i;
+	const char *base = leaf;
+	for (i=0; leaf[i]; i++)
+		if (leaf[i]=='/' || leaf[i]=='\\')
+			base = leaf+i+1;
+	for (i=0; i<wanted_count; i++)
+		if (!lstrcmpi(wanted_name[i], base))
+			return i;
+	return -1;
+}
+
+/*
+ * Read the zip directory. Install every member whose leaf is still in the
+ * wanted list and whose extension is allowed. One download then covers
+ * btsx_e1.zip holding both btsx_e1a.wad and btsx_e1b.wad. A pk3 member is
+ * skipped. Returns how many members were installed.
+ */
+static int install_wanted_from_zip(getwad_parms *gwp, const char *zipname)
+{
+	unzFile uzf;
+	char    member[512];
+	char    *outname, *errmsg;
+	int     n = 0, idx;
+
+	if ( (uzf=unzOpen(zipname)) == NULL )
+		return 0;
+	if (unzGoToFirstFile(uzf) != UNZ_OK)
+	{
+		unzClose(uzf);
+		return 0;
+	}
+	do
+	{
+		member[0] = '\0';
+		if (unzGetCurrentFileInfo(uzf,NULL,member,sizeof(member)-1,NULL,0,NULL,0) != UNZ_OK)
+			continue;
+		idx = wanted_index(member);
+		if (idx < 0)
+			continue;
+		if (!extension_allowed(wanted_name[idx]))
+			continue;
+		outname = make_outname(wad_dir, wanted_name[idx]);
+		if (!zip_extract(zipname, member, outname, 0, 1, &errmsg))
+		{
+			log_out(gwp, errmsg);
+			log_out(gwp, EOL);
+			continue;
+		}
+		log_out(gwp, "INSTALLED ");
+		log_out(gwp, wanted_name[idx]);
+		log_out(gwp, EOL);
+		wanted_name[idx][0] = '\0';
+		n++;
+	} while (unzGoToNextFile(uzf) == UNZ_OK);
+	unzClose(uzf);
+	return n;
+}
+
+/*
+ * Look at a zip link before downloading it. The central directory sits just
+ * before the end-of-directory record, and that record may be followed by a
+ * comment of up to 65535 bytes. A server that accepts ranges returns 206 for
+ * the tail and then for the directory. A server that ignores ranges returns
+ * 200 with the whole body; that is discarded and the link is left for the
+ * normal search. No host name is special-cased. Returns 1 when wanted
+ * members were installed.
+ *
+ * curl's CURLOPT_RANGE is the bare span ("-65557", "100-200"), not the HTTP
+ * header value "bytes=-65557".
+ */
+static char *new_tempfile(void);
+static int zip_holds_wanted(const char *zipname);
+static int install_wanted_from_zip(getwad_parms *gwp, const char *zipname);
+int WINAPI page_transfer(void *cookie, unsigned char *buf, int n);
+int WINAPI transfer_reset(void *cookie);
+int WINAPI page_status(void *cookie, inet_status_type ns, int ut, int ne,
+                       char *host, unsigned cur_bytes, unsigned tot_bytes);
+
+static unsigned long rd16(const unsigned char *p)
+{
+	return (unsigned long)p[0] | ((unsigned long)p[1] << 8);
+}
+
+static unsigned long rd32(const unsigned char *p)
+{
+	return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+	       ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Names stored in one central-directory blob. The blob is not a zip file,
+   so the unzip reader cannot open it. Returns how many still-wanted names
+   it lists. */
+static int cd_blob_holds_wanted(const unsigned char *cd, unsigned long len)
+{
+	unsigned long i = 0;
+	int n = 0;
+	while (i + 46 <= len)
+	{
+		unsigned long namelen, extra, comment;
+		char name[MAX_WADNAME+1];
+		if (cd[i] != 0x50 || cd[i+1] != 0x4b || cd[i+2] != 0x01 || cd[i+3] != 0x02)
+			break;
+		namelen = rd16(cd+i+28);
+		extra   = rd16(cd+i+30);
+		comment = rd16(cd+i+32);
+		if (i + 46 + namelen > len)
+			break;
+		if (namelen > 0 && namelen < sizeof(name))
+		{
+			memcpy(name, cd+i+46, namelen);
+			name[namelen] = '\0';
+			if (wanted_index(name) >= 0)
+				n++;
+		}
+		i += 46 + namelen + extra + comment;
+	}
+	return n;
+}
+
+/* Offset of the EOCD signature inside a tail that ends at EOF.
+   A comment may follow the 22-byte record, so the signature is not always
+   the last 22 bytes. Returns -1 when the tail is not an end record. */
+static long find_eocd(const unsigned char *tail, unsigned long len)
+{
+	long i;
+	if (len < 22)
+		return -1;
+	for (i = (long)len - 22; i >= 0; i--)
+	{
+		unsigned long comment;
+		if (tail[i] != 0x50 || tail[i+1] != 0x4b || tail[i+2] != 0x05 || tail[i+3] != 0x06)
+			continue;
+		comment = rd16(tail+i+20);
+		if ((unsigned long)i + 22 + comment == len)
+			return i;
+	}
+	return -1;
+}
+
+static int probe_zip_directory(getwad_parms *gwp, const char *url)
+{
+	char *eocd_path, *cd_path, range[64];
+	long  code = 0;
+	unsigned char *tail = NULL;
+	FILE *f;
+	unsigned long cd_size, cd_off, tail_len = 0;
+	long eocd_at;
+	int got = 0;
+
+	eocd_path = new_tempfile();
+	if (!eocd_path)
+		return 0;
+	eocd_path = strdup(eocd_path);
+	/* Suffix form. 22 bytes of record plus the longest legal comment. */
+	if (!curl_fetch_range(url, "-65557", eocd_path, &code) || code != 206)
+	{
+		free(eocd_path);
+		return 0;
+	}
+	f = fopen(eocd_path, "rb");
+	if (!f)
+	{
+		remove(eocd_path);
+		free(eocd_path);
+		return 0;
+	}
+	fseek(f, 0, SEEK_END);
+	tail_len = (unsigned long)ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (tail_len >= 22 && tail_len <= 65557UL)
+		tail = malloc(tail_len);
+	if (!tail || fread(tail, 1, tail_len, f) != tail_len)
+	{
+		fclose(f);
+		remove(eocd_path);
+		free(eocd_path);
+		free(tail);
+		return 0;
+	}
+	fclose(f);
+	remove(eocd_path);
+	free(eocd_path);
+	eocd_at = find_eocd(tail, tail_len);
+	if (eocd_at < 0)
+	{
+		free(tail);
+		return 0;
+	}
+	cd_size = rd32(tail+eocd_at+12);
+	cd_off  = rd32(tail+eocd_at+16);
+	free(tail);
+	/* 0xffffffff is the ZIP64 marker. Ordinary wad archives do not use it. */
+	if (cd_size == 0 || cd_size == 0xffffffffUL || cd_size > 2000000UL)
+		return 0;
+	if (cd_off == 0xffffffffUL)
+		return 0;
+	cd_path = new_tempfile();
+	if (!cd_path)
+		return 0;
+	cd_path = strdup(cd_path);
+	sprintf(range, "%lu-%lu", cd_off, cd_off + cd_size - 1);
+	if (!curl_fetch_range(url, range, cd_path, &code) || code != 206)
+	{
+		remove(cd_path);
+		free(cd_path);
+		return 0;
+	}
+	/* The range is only the directory: names, not file bytes. A hit means
+	   the full archive is worth one download. install_wanted_from_zip then
+	   extracts every still-wanted member. */
+	{
+		unsigned char *blob;
+		unsigned long blen;
+		FILE *cf = fopen(cd_path, "rb");
+		int holds = 0;
+		if (cf)
+		{
+			fseek(cf, 0, SEEK_END);
+			blen = (unsigned long)ftell(cf);
+			fseek(cf, 0, SEEK_SET);
+			blob = malloc(blen ? blen : 1);
+			if (blob && fread(blob, 1, blen, cf) == blen)
+				holds = cd_blob_holds_wanted(blob, blen);
+			free(blob);
+			fclose(cf);
+		}
+		if (holds > 0)
+	{
+		char *full;
+		transfer_parms tp;
+		inet_error_type iet;
+		char real_url[4096];
+		log_out(gwp, "CENTRAL DIRECTORY LISTS WANTED FILES" EOL);
+		full = new_tempfile();
+		if (full)
+		{
+			full = strdup(full);
+			tp.first_bytes = TRUE;
+			tp.gwp = gwp;
+			if ( (tp.f=fopen(full, WRITEBIN)) != NULL )
+			{
+				iet = inet_fetch((char *)url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TIMEOUT_SECS, real_url);
+				fclose(tp.f);
+				if (iet == INETERR_NOERROR)
+					got = install_wanted_from_zip(gwp, full) > 0;
+			}
+			remove(full);
+			free(full);
+		}
+	}
+	}
+	remove(cd_path);
+	free(cd_path);
+	return got;
+}
+
+static int current_still_wanted(void)
+{
+	int i;
+	for (i=0; i<wanted_count; i++)
+		if (wanted_name[i][0] && !lstrcmpi(wanted_name[i], target_wadname))
+			return 1;
+	return 0;
+}
+
+/* How many still-wanted names this zip's directory contains. */
+static int zip_holds_wanted(const char *zipname)
+{
+	unzFile uzf;
+	char    member[512];
+	int     n = 0;
+
+	if ( (uzf=unzOpen(zipname)) == NULL )
+		return 0;
+	if (unzGoToFirstFile(uzf) != UNZ_OK)
+	{
+		unzClose(uzf);
+		return 0;
+	}
+	do
+	{
+		member[0] = '\0';
+		if (unzGetCurrentFileInfo(uzf,NULL,member,sizeof(member)-1,NULL,0,NULL,0) != UNZ_OK)
+			continue;
+		if (wanted_index(member) >= 0)
+			n++;
+	} while (unzGoToNextFile(uzf) == UNZ_OK);
+	unzClose(uzf);
+	return n;
+}
+
 int WINAPI page_transfer(void *cookie,unsigned char *buf,int n)
 {
 	transfer_parms *tp = (transfer_parms *) cookie;
@@ -1510,6 +1885,35 @@ static BOOL url_ends_with(const char *s, const char *tgt)
 	return (end_test_1(s,tgt) || end_test_2(s,tgt));
 }
 
+/*
+ * Directory indexes link the archive, not the wad inside it. btsx_e2a_b2.wad
+ * is published as ./btsx_e2a_b2.zip. A trailing ".zip" is the same request:
+ * the archive is fetched and the wad of that basename is unpacked from it.
+ * Anything else (btsx_e1a.zip holding btsx_e1a.wad) is left to the caller.
+ */
+static BOOL url_ends_with_zip_of(const char *s, const char *tgt)
+{
+	int   n1, n2;
+	char  zipped[MAX_WADNAME+8];
+
+	n2 = (int) strlen(tgt);
+	if (n2<4 || lstrcmpi(tgt+n2-4,".wad"))
+		return FALSE;
+	if (n2+1 >= (int) sizeof(zipped))
+		return FALSE;
+	memcpy(zipped,tgt,n2-4);
+	memcpy(zipped+n2-4,".zip",5);
+	n1 = (int) strlen(s);
+	n2 = (int) strlen(zipped);
+	if (n1<n2)
+		return FALSE;
+	if (lstrcmpi(s+n1-n2,zipped))
+		return FALSE;
+	if (n1==n2)
+		return TRUE;
+	return ( strchr("/?=&\\",s[n1-n2-1]) != NULL );
+}
+
 static const char *file_header(const char *fname)
 {
 	FILE         *f;
@@ -1688,7 +2092,15 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 			}
 			case REQ_WAD:
 			{
+				int got;
 				log_out(gwp,"Opening ZIP file...");
+				got = install_wanted_from_zip(gwp, fname);
+				if (got > 0 && !current_still_wanted())
+				{
+					log_out(gwp,"SUCCESS!" EOL EOL "WAD FILE INSTALLED." EOL);
+					gwp->success = TRUE;
+					break;
+				}
 				outname = make_outname(wad_dir,target_wadname);
 				if (!zip_extract(fname, target_wadname, outname, 0, 1, &errmsg))
 				{
@@ -1961,10 +2373,27 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
 			continue;
 
+		/* A zip link is checked by its tail first. Servers that answer 206
+		   reveal the directory without the body. A match installs every
+		   wanted member from one full download. A server that does not do
+		   ranges is skipped here and still eligible for the name match. */
+		{
+			const char *hu = hrefs[i];
+			int hn = (int)strlen(hu);
+			if (hn >= 4 && !lstrcmpi(hu+hn-4, ".zip") && probe_zip_directory(gwp, hu))
+			{
+				if (!current_still_wanted())
+				{
+					gwp->success = TRUE;
+					break;
+				}
+			}
+		}
 		found = 0;
 		for (j=0; tgt[j]; j++)
 		{
-			if (url_ends_with(hrefs[i],tgt[j]))
+			if (url_ends_with(hrefs[i],tgt[j]) ||
+			    url_ends_with_zip_of(hrefs[i],tgt[j]))
 			{
 				found = 1;
 				break;
@@ -2233,8 +2662,9 @@ static void get_master_search_list(getwad_parms *gwp)
 				 * The published master list does not name monkey.zdaemon.org.
 				 * Keep it as an extra page or the refresh just above drops it.
 				 */
-				fprintf(f,"nextra=1\n");
+				fprintf(f,"nextra=2\n");
 				fprintf(f,"extra000=https://monkey.zdaemon.org/wads/\n");
+				fprintf(f,"extra001=https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%%s\n");
 				fclose(f);
 			}
 		}
@@ -2273,11 +2703,19 @@ static void back_work(void *pv)
 
 	if (!gwp->please_stop)
 	{
+		remember_wanted(gwp->pargs);
 		while (get_next_wadname(&(gwp->pargs)))
 		{
 			sprintf(search_page,"SEARCHING FOR %s..." EOL EOL, target_name(target_type) );
 			log_out(gwp,search_page);
 
+			if (target_type==REQ_WAD && !current_still_wanted())
+			{
+				gwp->success = TRUE;
+				nwads++;
+				nsuccess++;
+				continue;
+			}
 			gwp->success = FALSE;
 			if (getwad_version==1)
 			{

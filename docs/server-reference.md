@@ -23,8 +23,8 @@ Parameters that matter here:
 | --- | --- |
 | `@"<filename>"` | Read more arguments from a file |
 | `-cfg "<filename>"` | Server config. The manager uses `<name>.cfg` |
-| `-iwad "<filename>.wad"` | Game IWAD. Resolved inside `-waddir` |
-| `-file "<filename>.wad" ...` | Extra PWADs, pk3, or patches |
+| `-iwad "<filename>.wad"` | Game IWAD. Resolved inside `-waddir`. Write the name in lowercase: it has to match the file on disk |
+| `-file "<filename>.wad" ...` | Extra PWADs, pk3, or patches. Lowercase, same as the file in `wads/` |
 | `-waddir "<dirname>"` | Directory searched for wads (also the `WADDIR` environment variable) |
 | `-port <number>` | UDP port. One port per server |
 | `-log -clog -flog -wlog` | General, client, frag and weapon logs |
@@ -44,7 +44,7 @@ The copy in `docs/zserv.cfg.upstream` is the commented sample from the linux26 a
 | --- | --- |
 | Server information | `hostname`, `motd` (`<br>` is a newline), `website`, `email`, `master_advertise` (0 off, 1 master, 2 LAN, 3 both), `maxclients`, `maxplayers` (max 100, players must not exceed clients) |
 | Empty server | `restartemptymap` (0 keep, 1 reset, 2 next map), `sleep_on_empty` (0 off, 1 sleep but keep the level timer, 2 sleep everything) |
-| Wads | `optional_wads` (space-separated, no paths), `setaltwads "a=b=c"` (checksum equivalents; one side must be loaded and the others must be findable), `auto_altwads` (clients may use FreeDoom instead of doom/doom2/tnt/plutonia; on by default) |
+| Wads | `optional_wads` (space-separated, no paths; a client may join without them, and this manager still downloads each name before the server starts), `setaltwads "a=b=c"` (checksum equivalents; one side must be loaded and the others must be findable), `auto_altwads` (clients may use FreeDoom instead of doom/doom2/tnt/plutonia; on by default) |
 | Logs | `log_disposition` (0 keep, 1 move to `old-logs`, 2 delete), `log_publish`, `log_scores` |
 | Security | `rcon_password` empty disables rcon, `sv_maxclientsperip`, `banlist_url`, `spam_window` / `spam_limit`, `sv_fakeplayerprotection` |
 | Access | `password`, `join_password`, `acl` (invite-only nicks) |
@@ -97,7 +97,7 @@ GetWAD finds a wad by name, downloads the archive, unpacks it and drops the wad 
 getwad [-d wad_directory] wad_name [wad_name ...]
 ```
 
-Exit status: 0 found, 2 not found, 1 usage or a missing wad directory. It contacts `getwad.zdaemon.org` for the search list, then the listed pages. It understands HTTP, HTTPS and FTP, and wad/pk3/pk7/zip. The copy built here reads and writes `getwad.ini` beside the binary (the file shipped in the release, which also lists `https://monkey.zdaemon.org/wads/` and does not list `rarefiles.com`) and stores downloaded files with lowercase names. Upstream 2.9 used `/usr/local/etc/getwad.ini` and kept the archive's own capitalization.
+Exit status: 0 found, 2 not found, 1 usage or a missing wad directory. It contacts `getwad.zdaemon.org` for the search list, then the listed pages. It understands HTTP, HTTPS and FTP, and wad/pk3/pk7/zip. A directory link named `<wad>.zip` is downloaded and the wad of that name is unpacked from the archive. The search list also asks the idgames filename search. The manager passes every missing name in one call. A link ending in `.zip` is read from its tail first, when the server answers `206 Partial Content`: the end record (comment included) and then only the central directory. If that directory names files still missing, the archive is downloaded once and each matching `.wad` is installed from it. A server that ignores ranges and answers `200` is left to the ordinary name match. Members whose extension is not in `WAD_EXTENSIONS` (default `.wad`), including pk3, are not installed. The installed file name is lowercase, whatever case the archive used. The copy built here reads and writes `getwad.ini` beside the binary (the file shipped in the release).
 
 The manager calls it only for non-commercial names. A name in the commercial table above is fetched as FreeDoom instead.
 

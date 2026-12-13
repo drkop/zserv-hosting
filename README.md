@@ -76,9 +76,12 @@ curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv
 ## Commands
 
 ```text
-zserv_manager.sh start-all              start every enabled server that is down
-zserv_manager.sh stop-all               stop every server session
-zserv_manager.sh restart                stop, then start the enabled servers
+zserv_manager.sh start <name>           fetch wads, then start that server if it is down
+zserv_manager.sh start --all            start every enabled server that is down
+zserv_manager.sh stop <name>            stop that server session
+zserv_manager.sh stop --all             stop every server session
+zserv_manager.sh restart <name>         stop that server, then start it
+zserv_manager.sh restart --all          stop, then start the enabled servers
 zserv_manager.sh status                 running, stopped, disabled, or incomplete
 zserv_manager.sh update                 manager, zserv, and getwad
 zserv_manager.sh update-self            manager only
@@ -90,7 +93,7 @@ zserv_manager.sh rotate                 gzip logs, drop archives older than 30 d
 zserv_manager.sh help
 ```
 
-`start-all` locks `run/manager.lock`, so the boot job and the ten-minute check take turns instead of starting the same server twice.
+`start` locks `run/manager.lock`, so the boot job and the ten-minute check take turns instead of starting the same server twice. The second argument is the server directory, or `--all`.
 
 `update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. Servers that are already running stay up.
 
@@ -132,12 +135,12 @@ cp template.rsp "$base/cfg/$name/$name.rsp"
 In the response file, `-cfg` has to name `$name.cfg`. Then:
 
 ```bash
-~/bin/zserv_manager.sh start-all
+~/bin/zserv_manager.sh start duel
 ~/bin/zserv_manager.sh status
 tmux a -t duel          # or: screen -r duel
 ```
 
-`nostart` keeps a server out of `start-all`, including cron and boot. Delete the file when you want it to start.
+`nostart` keeps a server out of `start`, including `start --all`, cron and boot. Delete the file when you want it to start.
 
 ```bash
 touch "$base/cfg/$name/nostart"
@@ -147,16 +150,16 @@ The example server is installed with `nostart` and `rcon_password` set to `chang
 
 ```bash
 rm ~/zserv-hosting/cfg/example/nostart
-~/bin/zserv_manager.sh start-all
+~/bin/zserv_manager.sh start example
 ```
 
-The session fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays, and the next `start-all` opens a fresh one. `crash.log` records the start.
+`start` fetches the wads and then hands the window to `zserv`, so attaching shows the `zserv` console. After `zserv` exits the window stays, and the next `start` opens a fresh one. `crash.log` records the start.
 
 ## Wads
 
-The names come from `-iwad`, `-file` and `optional_wads`. A file already sitting in `wads/` is used as it is. A missing name is fetched on its own, and the summary at the end lists the ones you still have to copy in by hand, with the reason. The server starts after the summary either way.
+Write wad names in lowercase in `-iwad`, `-file` and `optional_wads`. `zserv` opens the file under that exact name. A file already sitting in `wads/` is used as it is. A missing name is fetched on its own, and the summary at the end lists the ones you still have to copy in by hand, with the reason. Downloaded files are stored in lowercase.
 
-You see that summary when you attach: the session prints it, then starts `zserv`. `getwads --all` prints the same summary for every server and leaves them stopped. A server directory may itself be named `all`. The flag, not the directory, means every server.
+`-iwad`, `-file` and `optional_wads` have to be in `wads/` before the session is opened. A client can join without an optional wad; the server listed it, so `start` still fetches it and waits for the file. Copy in by hand anything the summary still lists, then run `start` again. `getwads --all` prints the same summary for every server and leaves them stopped.
 
 | Asked for | What happens |
 | --- | --- |
@@ -167,7 +170,7 @@ You see that summary when you attach: the session prints it, then starts `zserv`
 | `heretic.wad`, `heretic1.wad` | `blasphem.wad` is downloaded. Point `-iwad` at that name, or put the real Heretic IWAD in place: zserv only loads Blasphemer under its own name |
 | `blasphem.wad` | Blasphemer, installed as `blasphem.wad` |
 | `hexen.wad`, `strife.wad` and their expansions | listed in the summary. No finished free IWAD |
-| anything else | GetWAD searches the public wad indexes |
+| anything else | GetWAD searches the public wad indexes, including the idgames filename search. One search is given every name still missing. A `.zip` link is read from its tail when the server sends a partial body. If that directory lists names still missing, the archive is downloaded once and every matching `.wad` is installed. |
 
 Commercial Doom IWADs stay yours to supply. When `doom.wad` or `doom1.wad` is missing, the manager fetches `freedoom1.wad` and gives `doom.wad` a second directory entry for that same file, a hard link, so `-iwad doom.wad` opens an ordinary file. `doom2.wad` works the same way with `freedoom2.wad`. Drop the real wad on top of `doom.wad` when you have it. `freedoom1.wad` stays, and your own file under the commercial name stays too. A symlink left there by an older version becomes this hard link on the next run.
 
@@ -175,7 +178,7 @@ When the FreeDoom or Blasphemer release changes, the manager fetches it again. A
 
 `auto_altwads 1`, the zserv default, lets a FreeDoom client join a server that loaded the commercial IWAD.
 
-GetWAD 2.9 by Hippocrates Sendoukas is patched here: installed names are lowercase, and the search list is `getwad.ini` next to the binary. That list is the upstream master list plus `https://monkey.zdaemon.org/wads/`. Its license is [getwad/COPYING](getwad/COPYING), separate from the MIT license of this repository.
+GetWAD 2.9 by Hippocrates Sendoukas is patched here: installed names are lowercase, and the search list is `getwad.ini` next to the binary. Its license is [getwad/COPYING](getwad/COPYING), separate from the MIT license of this repository. `WAD_EXTENSIONS` (default `.wad`) is the list of archive members that are installed.
 
 Server cvars and the upstream `zserv.cfg` notes are in [docs/server-reference.md](docs/server-reference.md).
 
@@ -187,8 +190,8 @@ The installer writes this block for the current user. Paths match that user.
 # BEGIN zserv-hosting
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 HOME=/home/you
-@reboot /home/you/bin/zserv_manager.sh start-all
-*/10 * * * * /home/you/bin/zserv_manager.sh start-all >> /home/you/zserv-hosting/logs/watchdog.log 2>&1
+@reboot /home/you/bin/zserv_manager.sh start --all
+*/10 * * * * /home/you/bin/zserv_manager.sh start --all >> /home/you/zserv-hosting/logs/watchdog.log 2>&1
 0 0 * * 3 /home/you/bin/zserv_manager.sh update >> /home/you/zserv-hosting/logs/update.log 2>&1
 0 1 * * 3 /home/you/bin/zserv_manager.sh rotate >> /home/you/zserv-hosting/logs/rotate.log 2>&1
 # END zserv-hosting

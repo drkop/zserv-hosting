@@ -125,8 +125,8 @@ install_crontab() {
 ${CRON_MARK_BEGIN}
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 HOME=${HOME}
-@reboot ${target} start-all
-*/10 * * * * ${target} start-all >> ${LOGDIR}/watchdog.log 2>&1
+@reboot ${target} start --all
+*/10 * * * * ${target} start --all >> ${LOGDIR}/watchdog.log 2>&1
 0 0 * * 3 ${target} update >> ${LOGDIR}/update.log 2>&1
 0 1 * * 3 ${target} rotate >> ${LOGDIR}/rotate.log 2>&1
 ${CRON_MARK_END}
