@@ -65,6 +65,8 @@ cd zserv-hosting
 
 Run it again whenever you like. An example config you already have is kept, the crontab block is rewritten, and your other crontab lines stay. `~/bin` is added to `PATH` in `~/.profile` for new login shells. The first time, if `zserv` is absent, the manager downloads the latest `zserv*_linux26.tgz`.
 
+`bfg_training.wad` and `sounds_.wad` land in `wads/` only when that name is not already there. `getwad` is installed when `bin/getwad` is missing, and replaced when `getwad.version` in the release is newer than the copy you have. The same version stays.
+
 If `~/bin/zserv_manager.sh` is already a different script, the installer stops. `--force` replaces it. When `MANAGER_VERSION` in the new file differs from the one that was installed, and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. The previous script stays beside the new one as `zserv_manager.sh.<old>`:
 
 ```bash
@@ -251,7 +253,7 @@ Each line starts with `[YYYY-MM-DD HH:MM:SS]`. A check that changed nothing writ
 
 ## Cutting a release
 
-Set `MANAGER_VERSION` on the third line of `zserv_manager.sh` to the same `X.Y.Z` as the tag, then push the tag. The release job publishes only when the two match. `getwad/VERSION` belongs to the GetWAD program. The tag you push is the manager's version.
+Set `MANAGER_VERSION` near the top of `zserv_manager.sh` to the same `X.Y.Z` as the tag, then push the tag. The release job publishes only when the two match. `getwad/VERSION` belongs to the GetWAD program. The tag you push is the manager's version. A newer `getwad/VERSION` is a manager release too, so that change raises `MANAGER_VERSION` as well.
 
 ```bash
 git tag v1.0.0

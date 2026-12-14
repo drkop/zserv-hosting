@@ -22,13 +22,17 @@ real crontab.
 If the container is not running, start the existing one. Do not invent a
 second sandbox while `zserv-deb13` is available.
 
-## A getwad version bump bumps the manager
+## The manager version follows the manager
 
-`getwad/VERSION` and `MANAGER_VERSION` in `zserv_manager.sh` move together.
-When you change `getwad/VERSION`, raise `MANAGER_VERSION` in the same change,
-one patch step, unless that change already raised it. The release tag is
-`v<MANAGER_VERSION>`, and the release job refuses a tag that does not match
-the script.
+`MANAGER_VERSION` in `zserv_manager.sh` is the manager's own version. Raise it
+one patch step in the same change that edits `zserv_manager.sh` or
+`zserv_manager_install.sh`, unless that change already raised it. A change
+that touches only `getwad/`, the docs, or the bundled wads does not.
+
+`getwad/VERSION` is independent. When that file changes, raise
+`MANAGER_VERSION` as well, one patch step, unless this change already raised
+it. The release tag is `v<MANAGER_VERSION>`, and the release job refuses a
+tag that does not match the script. The tag is not `getwad/VERSION`.
 
 ## Tests run the code in the tree
 

@@ -25,9 +25,13 @@
 #
 # Repeat runs keep an example config that already exists, and replace the
 # marked crontab block without touching other jobs. --force replaces the
-# manager in ~/bin and rebuilds or re-downloads getwad. A manager whose
-# MANAGER_VERSION changed restarts a daemon that is already running. The
-# same version leaves that process alone. Server sessions stay either way.
+# manager in ~/bin. getwad is built or downloaded when it is missing, and
+# again when getwad.version in this tree or in the release is newer than the
+# copy already installed. The same version is left in place. bfg_training.wad
+# and sounds_.wad are copied only when that name is not already in wads/.
+# A manager whose MANAGER_VERSION changed restarts a daemon that is already
+# running. The same version leaves that process alone. Server sessions stay
+# either way.
 
 set -euo pipefail
 umask 077
@@ -215,18 +219,69 @@ place_templates() {
     fi
 }
 
+# These two files ship with the installer and do not change between releases.
+# A name already in wads/ is the operator's copy, so it is not downloaded again.
 place_bundled_wads() {
-    local root wad
+    local root wad dest
     root="$1"
     mkdir -p "$WADDIR"
     for wad in bfg_training.wad sounds_.wad; do
+        dest="${WADDIR}/${wad}"
+        if [[ -s "$dest" ]]; then
+            info "  ${wad} already present, left in place"
+            continue
+        fi
         if [[ -n "$root" && -f "${root}/${wad}" ]]; then
-            cp -p -- "${root}/${wad}" "${WADDIR}/${wad}"
+            cp -p -- "${root}/${wad}" "$dest"
             info "  ${wad}"
         else
-            fetch "$wad" "${WADDIR}/${wad}"
+            fetch "$wad" "$dest"
         fi
     done
+}
+
+# Version recorded next to the installed getwad. Empty when the stamp is absent.
+installed_getwad_version() {
+    local stamp="${BINDIR}/getwad.version" found=""
+    [[ -f "$stamp" ]] || return 1
+    found="$(tr -d '[:space:]' <"$stamp")"
+    [[ -n "$found" ]] || return 1
+    printf '%s\n' "$found"
+}
+
+# True when the first version is strictly newer. Compared as versions, so
+# 2.9.10 sorts above 2.9.9. An empty installed version is not newer.
+version_gt() {
+    local winner
+    [[ -n "$1" && -n "$2" ]] || return 1
+    winner="$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)"
+    [[ "$winner" == "$1" && "$1" != "$2" ]]
+}
+
+# True when getwad has to be built or downloaded. A missing binary, or a
+# missing version stamp, always does. A checkout compares getwad/VERSION in
+# the tree. A release compares the small getwad.version file, so the binary
+# is downloaded only when that version is newer than the installed one.
+getwad_needs_install() {
+    local root="$1" have="" offered="" page
+    [[ -x "$GETWAD_BIN" ]] || return 0
+    have="$(installed_getwad_version || true)"
+    [[ -n "$have" ]] || return 0
+    if [[ -n "$root" && -f "${root}/getwad/VERSION" ]]; then
+        offered="$(tr -d '[:space:]' <"${root}/getwad/VERSION")"
+        version_gt "$offered" "$have"
+        return
+    fi
+    page="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
+    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
+        -o "$page" "${LATEST_BASE}/getwad.version"; then
+        rm -f -- "$page"
+        die "Could not read getwad.version from ${LATEST_BASE}/getwad.version"
+    fi
+    offered="$(tr -d '[:space:]' <"$page")"
+    rm -f -- "$page"
+    [[ -n "$offered" ]] || die "Downloaded getwad.version is empty"
+    version_gt "$offered" "$have"
 }
 
 # MANAGER_VERSION= from a manager script. Empty when the line is absent.
@@ -334,19 +389,18 @@ install_all() {
     place_templates "$root"
     place_bundled_wads "$root"
 
-    if [[ -n "$root" ]]; then
-        if [[ ! -x "$GETWAD_BIN" || "$force" == "--force" ]]; then
+    # Missing binary, or a newer getwad.version than the one recorded beside
+    # the installed copy. --force still replaces the manager. It does not by
+    # itself download getwad again when the version is the same.
+    if getwad_needs_install "$root"; then
+        if [[ -n "$root" ]]; then
             build_getwad_from_tree "$root" \
                 || die "A checkout install builds getwad from source. Install a C compiler, make, libcurl, and the zlib headers (Debian: zlib1g-dev)."
         else
-            info "✅ getwad already present (the manager's update-getwad checks for a newer release)"
+            install_getwad_from_release
         fi
     else
-        if [[ ! -x "$GETWAD_BIN" || "$force" == "--force" ]]; then
-            install_getwad_from_release
-        else
-            info "✅ getwad already present (the manager's update-getwad checks for a newer release)"
-        fi
+        info "✅ getwad $(installed_getwad_version) already installed"
     fi
 
     ensure_user_path
