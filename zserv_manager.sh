@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.19"
+MANAGER_VERSION="1.1.20"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -77,6 +77,53 @@ cleanup_forget_dir() {
     done
     CLEANUP_DIRS=("${kept[@]+"${kept[@]}"}")
     cleanup_persist_drop "$drop"
+}
+
+# GitHub's anonymous API allows 60 requests an hour per IP. A shared address
+# spends that quickly and answers HTTP 403 with a JSON body that says
+# "rate limit exceeded". curl -f throws that body away and prints only
+# "The requested URL returned error: 403". --retry does not retry 403, and
+# --retry-on-http is not in the curl this runs on (8.14), so the retry is a
+# loop here. The body of the last answer is kept for the error line.
+CURL_GH_API=(
+    -sS -L --speed-limit 100 --speed-time 30
+    -H "Accept: application/vnd.github+json"
+    -H "User-Agent: zserv-hosting"
+)
+
+# Fetch a GitHub API URL into $1. Succeeds only on HTTP 2xx. A 403 or 429 is
+# tried again, three more times, a second apart. curl's own --retry skips 403,
+# so the attempts are counted here and curl is not also told to retry.
+# --fail-with-body keeps the JSON of the last answer. -w is captured, not
+# written into the body, because -o takes the body.
+github_api_get() {
+    local dest="$1" url="$2" code="" try
+    for try in 1 2 3 4; do
+        code="$(curl "${CURL_GH_API[@]}" --fail-with-body -o "$dest" \
+            -w "%{http_code}" "$url" || true)"
+        [[ "$code" =~ ^2[0-9][0-9]$ ]] && return 0
+        case "$code" in
+            403|429|500|502|503|504)
+                (( try < 4 )) && sleep 1
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# First line of a GitHub error JSON, or the whole body when it is not JSON.
+# Empty when the file is missing. Used after a failed API fetch.
+github_error_text() {
+    local page="$1" msg=""
+    [[ -s "$page" ]] || return 0
+    msg="$(grep -m1 -Eo '"message"[[:space:]]*:[[:space:]]*"[^"]*"' "$page" \
+        | sed -E 's/.*"message"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/')"
+    if [[ -n "$msg" ]]; then
+        printf '%s\n' "$msg"
+    else
+        tr '\n' ' ' <"$page" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+    fi
 }
 
 cleanup_forget_file() {
@@ -183,12 +230,16 @@ USERBIN="${USERBIN:-${HOME}/bin}"
 MANAGER_NAME="zserv_manager.sh"
 INSTALLER_NAME="zserv_manager_install.sh"
 ZSERV_DOWNLOADS_URL="${ZSERV_DOWNLOADS_URL:-https://www.zdaemon.org/?CMD=downloads}"
-# GitHub repo that publishes the v* release. getwad is one file of that release.
+# GitHub repo that publishes the v* release. getwad is one file of that release,
+# built from getwad/ in this tree. It is not a separate GetWAD project release.
 GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
 GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
 # releases/latest/download/<file> follows the release GitHub marks latest.
 # releases/download/latest/<file> is a 404: "latest" is a flag, not a tag.
 LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
+# Files of one real tag, not the "latest" alias. update-getwad fetches
+# getwad, getwad.ini and getwad.version from here after the API names the tag.
+GETWAD_DOWNLOAD_BASE="${GETWAD_DOWNLOAD_BASE:-https://github.com/${GETWAD_REPO}/releases/download}"
 # FreeDoom is the free stand-in for commercial id Software IWADs.
 FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.12.1}"
 FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
@@ -2308,9 +2359,8 @@ latest_getwad_release() {
     local page tag ver url
     need_cmd curl
     page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
-        -H "Accept: application/vnd.github+json" \
-        -o "$page" "${GETWAD_API}/latest"; then
+    if ! github_api_get "$page" "${GETWAD_API}/latest"; then
+        info "❌ GitHub API ${GETWAD_API}/latest: $(github_error_text "$page")"
         rm -f -- "$page"
         return 1
     fi
@@ -2318,7 +2368,7 @@ latest_getwad_release() {
         | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
     rm -f -- "$page"
     [[ "$tag" =~ ^v[0-9]+([.][0-9]+)*$ ]] || return 1
-    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.version"
+    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad.version"
     page="$(mktemp)"
     if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$page" "$url"; then
         rm -f -- "$page"
@@ -2342,7 +2392,7 @@ update_getwad() {
     need_cmd curl
     current="$(installed_getwad_version || true)"
     debug "🔄 Looking up the latest getwad release..."
-    pair="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}"
+    pair="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}/latest"
     tag="${pair%% *}"
     latest="${pair#* }"
     if [[ -n "$current" && -x "$GETWAD_BIN" ]] && ! version_gt "$latest" "$current"; then
@@ -2351,12 +2401,12 @@ update_getwad() {
     fi
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad-release.XXXXXX")"
     cleanup_register_dir "$tmp"
-    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad"
+    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad"
     debug "⬇️  getwad ${latest} (${tag})"
     curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
-    url="https://github.com/${GETWAD_REPO}/releases/download/${tag}/getwad.ini"
+    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad.ini"
     curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad.ini" "$url" \
         || die "Download failed: ${url}"
     [[ -s "${tmp}/getwad.ini" ]] || die "Downloaded getwad.ini is empty"
@@ -2391,9 +2441,11 @@ latest_manager_tag() {
     local page tag
     need_cmd curl
     page="$(mktemp)"
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
-        -H "Accept: application/vnd.github+json" \
-        "${GETWAD_API}/latest" -o "$page" || { rm -f -- "$page"; return 1; }
+    if ! github_api_get "$page" "${GETWAD_API}/latest"; then
+        info "❌ GitHub API ${GETWAD_API}/latest: $(github_error_text "$page")"
+        rm -f -- "$page"
+        return 1
+    fi
     tag="$(grep -m1 -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' "$page" \
         | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
     rm -f -- "$page"
@@ -2413,7 +2465,7 @@ update_self() {
     current="$(manager_version_of "$target" || true)"
     [[ -n "$current" ]] || die "Installed script has no MANAGER_VERSION"
     debug "🔄 Looking up the latest manager release..."
-    tag="$(latest_manager_tag)" || die "Could not read the latest release from ${GETWAD_API}"
+    tag="$(latest_manager_tag)" || die "Could not read the latest release from ${GETWAD_API}/latest"
     if ! version_gt "${tag#v}" "$current"; then
         debug "✅ zserv_manager.sh is already up to date (${current})"
         return 0
@@ -2491,7 +2543,7 @@ Commands:
   update-self         Ask GitHub if the release marked latest is newer, then replace this script via a temp file
                       Restarts the daemon when the installed version changes
   update-zserv        Download the latest linux26 zserv and replace it if newer
-  update-getwad       Download a newer getwad release from GitHub when one exists
+  update-getwad       Download the getwad shipped in the latest manager release when its version is newer
   getwads --all       Download missing wads for every server. Skip files already present. One failure does not stop the rest. Prints what to copy by hand
   getwads <name>      Same, for one server, then return
   rotate              Copytruncate logs, gzip the copies, drop archives older than 30 days

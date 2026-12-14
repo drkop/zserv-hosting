@@ -119,7 +119,7 @@ The number after the name is that server's `-port`. A line above the list names 
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
-`update-getwad` replaces `getwad` and `getwad.ini` together when a newer `getwad.version` is published.
+`update-getwad` reads the release GitHub marks latest and replaces `getwad` and `getwad.ini` together when that release's `getwad.version` is newer than the copy you have. Both files are the build of `getwad/` published with that release. When the release API refuses the lookup, the message includes the reason and the command retries a few times before it stops.
 
 ## Where things go
 
