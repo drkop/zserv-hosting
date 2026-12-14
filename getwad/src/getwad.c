@@ -2183,20 +2183,26 @@ static int url_leaf(const char *url, char *dest, int destsz)
 	return n;
 }
 
-/* 0 when the archive stem is the basename.
+/* 0 when the archive stem is the basename (uacultra.zip for uacultra.wad).
    1 when the stem is that basename with the last character dropped
-   (uacultra.zip, and also uacultr.zip, for uacultra.wad).
-   -1 for a longer name, a prefix, a name two letters off, or anything else.
-   Those archives are not opened and their contents are not read. */
+   (uacultr.zip for uacultra.wad).
+   2 when the stem is the basename with a suffix after it. btsx_e1a.wad is
+   published inside btsx_e1.zip, and btsx_e1a-1.1.4.zip holds the versioned
+   member, not the name the config asks for. The body is still not fetched
+   until the central directory names a file still wanted.
+   -1 when the stem is shorter by more than one letter, or does not start
+   with the basename. Those archives are not opened. */
 static int basename_rank(const char *stem, int stem_len, const char *base, int base_len)
 {
 	if (stem_len <= 0 || base_len <= 0)
 		return -1;
 	if (stem_len == base_len)
 		return memcmp(stem, base, base_len) ? -1 : 0;
-	if (stem_len != base_len - 1)
-		return -1;
-	return memcmp(stem, base, stem_len) ? -1 : 1;
+	if (stem_len == base_len - 1)
+		return memcmp(stem, base, stem_len) ? -1 : 1;
+	if (stem_len > base_len && memcmp(stem, base, base_len) == 0)
+		return 2;
+	return -1;
 }
 
 static const char *file_header(const char *fname)
@@ -2590,10 +2596,12 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 	return FALSE;
 }
 
-/* A search page (%s in the URL that was fetched) may name the archive
-   uacultra.zip or, one letter shorter, uacultr.zip. A directory listing
-   has no %s and is matched the same way: the wad, the zip of that
-   basename, then the zip one letter shorter. Nothing else is opened. */
+/* A search page (%s in the URL that was fetched) and a directory listing
+   are matched the same way. The wad itself, then the zip of that exact
+   basename. After both miss: the zip one letter shorter, then a longer
+   zip whose name starts with that basename. A longer zip is downloaded
+   only when its directory names a file still wanted. Anything that does
+   not start with the basename is not opened. */
 static int page_is_search;
 /* 1 while the link was chosen because its name is close to the basename,
    not because it is the exact file. Such a link is kept only when its
@@ -2669,7 +2677,8 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 	const char       *tgt[REQ_TYPECOUNT];
 	char             leaf[MAX_HREF_SIZE+1];
 	int              shorter[64];
-	int              nshorter;
+	int              longer[64];
+	int              nshorter, nlonger;
 	int              bn, li;
 
 	if (handle_zip_or_wad(gwp,fname,base_url))
@@ -2720,16 +2729,18 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 
 	bn = (int)strlen(target_basename);
 	nshorter = 0;
+	nlonger = 0;
 
 	/*
-	 * The only archive that is not the exact name: the zip one letter
-	 * shorter than the basename. The exact zip is taken in the loop below,
-	 * together with the wad itself. A longer zip, a zip that merely contains
-	 * the basename, or a zip two letters off is not queued.
+	 * Archives that are not the exact name. Rank 1 is one letter shorter.
+	 * Rank 2 is longer and starts with the basename (btsx_e1.zip when the
+	 * request is btsx_e1a.wad). The exact zip is taken in the loop below,
+	 * together with the wad itself. A stem that does not start with the
+	 * basename is not queued, so the directory is not walked zip by zip.
 	 */
 	for (i=0; hrefs[i]; i++)
 	{
-		int hn, stem;
+		int hn, stem, rank;
 
 		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
 			continue;
@@ -2739,10 +2750,11 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		if (lstrcmpi(leaf+hn-4, ".zip"))
 			continue;
 		stem = hn - 4;
-		if (basename_rank(leaf, stem, target_basename, bn) != 1)
-			continue;
-		if (nshorter < 64)
+		rank = basename_rank(leaf, stem, target_basename, bn);
+		if (rank == 1 && nshorter < 64)
 			shorter[nshorter++] = i;
+		else if (rank == 2 && nlonger < 64)
+			longer[nlonger++] = i;
 	}
 
 	for (i=0; hrefs[i]; i++)
@@ -2770,14 +2782,18 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 			break;
 	}
 
-	/* The zip one letter shorter than the basename. Only after the exact
-	   file and the exact zip missed. Its directory is read first; the body
-	   is fetched only when that directory names a file still wanted. */
+	/* Not the exact name. Only after the file itself and the exact zip
+	   missed. The directory is read first; the body is fetched only when
+	   that directory names a file still wanted. One letter shorter comes
+	   before a longer name, so uacultr.zip is still tried ahead of a pack
+	   that merely starts with the basename. */
 	if (!gwp->success && !gwp->please_stop)
 	{
 		href_is_near = 1;
 		for (li=0; li<nshorter && !gwp->success && !gwp->please_stop; li++)
 			take_href(gwp, hrefs[shorter[li]], tempname, level);
+		for (li=0; li<nlonger && !gwp->success && !gwp->please_stop; li++)
+			take_href(gwp, hrefs[longer[li]], tempname, level);
 		href_is_near = 0;
 	}
 	delete_hrefs(hrefs);
@@ -2908,11 +2924,7 @@ static void get_master_search_list(getwad_parms *gwp)
 	char             *tempname;
 	char             *master[MAX_PREDEF], buf[MAX_HREF_SIZE+1];
 
-	if ( (tempname=new_tempfile()) == NULL )
-	{
-		log_out(gwp,"Cannot create temp file" EOL);
-		return;
-	}
+	tempname = NULL;
 	log_out(gwp,"FETCHING THE SEARCH LIST..." EOL EOL);
 
 	for (i=0; master_pages[i]; i++)
@@ -2923,12 +2935,21 @@ static void get_master_search_list(getwad_parms *gwp)
 	i = rand() % nmasterpages;
 	for (attempt=0;  attempt<nmasterpages;  i=(i+1) % nmasterpages, attempt++)
 	{
+		/* temp_remove frees the name. The next mirror needs its own file,
+		   or the fopen below uses the pointer just freed. */
+		if ( (tempname=new_tempfile()) == NULL )
+		{
+			log_out(gwp,"Cannot create temp file" EOL);
+			return;
+		}
 		tp.first_bytes = TRUE;
 		tp.gwp = gwp;
 		tp.fd = -1;
 		if ( (tp.f=fopen(tempname,WRITEBIN)) == NULL )
 		{
 			log_out(gwp,"Cannot open temp file" EOL);
+			temp_remove(tempname);
+			tempname = NULL;
 			continue;
 		}
 		SendMessage(gwp->hpb,PBM_SETPOS,0,0);
@@ -2942,12 +2963,14 @@ static void get_master_search_list(getwad_parms *gwp)
 		if (iet!=INETERR_NOERROR)
 		{
 			temp_remove(tempname);
+			tempname = NULL;
 			continue;
 		}
 		if ( (f=fopen(tempname,"r")) == NULL )
 		{
 			log_out(gwp,"Cannot read temp file" EOL);
 			temp_remove(tempname);
+			tempname = NULL;
 			continue;
 		}
 		nmaster = 0;
@@ -2982,6 +3005,7 @@ static void get_master_search_list(getwad_parms *gwp)
 		}
 		fclose(f);
 		temp_remove(tempname);
+		tempname = NULL;
 		if (nmaster==0) continue;
 
 		#if _WIN32
@@ -3028,11 +3052,16 @@ static void get_master_search_list(getwad_parms *gwp)
 				   would drop them, so they are written back here.
 				   dogsoft is a search (%s). The master copy above is the
 				   same search, rewritten from the old getwad.php line. */
-				fprintf(f,"nextra=4\n");
+				fprintf(f,"nextra=5\n");
 				fprintf(f,"extra000=https://monkey.zdaemon.org/wads/\n");
-				fprintf(f,"extra001=https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%%s\n");
-				fprintf(f,"extra002=https://iddqd.ru/levels?file=%%s\n");
-				fprintf(f,"extra003=https://doom.dogsoft.net/getwad.php?search=%%s\n");
+				/* idgames packs are filed by the pack name. btsx_e1.zip
+				   holds btsx_e1a.wad. The mirror is a directory of those
+				   packs. The api line below is the search, and it is not
+				   this directory. */
+				fprintf(f,"extra001=https://youfailit.net/pub/idgames/levels/doom2/megawads/\n");
+				fprintf(f,"extra002=https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%%s\n");
+				fprintf(f,"extra003=https://iddqd.ru/levels?file=%%s\n");
+				fprintf(f,"extra004=https://doom.dogsoft.net/getwad.php?search=%%s\n");
 				fclose(f);
 			}
 		}
