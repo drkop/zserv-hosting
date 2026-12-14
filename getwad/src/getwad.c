@@ -45,6 +45,7 @@
 	static  HINSTANCE   hinst;
 	#define strdup(s)   _strdup(s)
 	#define mktemp(s)   _mktemp(s)
+	#define temp_remove(path) remove(path)
 //	#include "dbgprintf.c"
 #else
 	#include <stdlib.h>
@@ -71,7 +72,8 @@
 	static char             g_ini_buf[MAX_PATH+1];
 	static const char      *g_ini_name = g_ini_buf;
 	/*
-	 * new_tempfile() only returns a name. The file is removed on the normal
+	 * new_tempfile() creates the file with mkstemp and returns a private copy of
+	 * its name. The caller frees that copy. The file is removed on the normal
 	 * path. A signal kills the process before that remove, so the name is
 	 * also written here and unlinked from the handler. The list lives under
 	 * the temp directory, next to the gw* files it names.
@@ -171,6 +173,7 @@ static char *suggested[] = {
 	"https://monkey.zdaemon.org/wads/",
 	"https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%s",
 	"https://iddqd.ru/levels?file=%s",
+	"https://doom.dogsoft.net/getwad.php?search=%s",
 	NULL };
 
 static char *master_pages[] = {
@@ -1403,18 +1406,16 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	eocd_path = new_tempfile();
 	if (!eocd_path)
 		return 0;
-	eocd_path = strdup(eocd_path);
 	/* Suffix form. 22 bytes of record plus the longest legal comment. */
 	if (!curl_fetch_range(url, "-65557", eocd_path, &code) || code != 206)
 	{
-		free(eocd_path);
+		temp_remove(eocd_path);
 		return 0;
 	}
 	f = fopen(eocd_path, "rb");
 	if (!f)
 	{
 		temp_remove(eocd_path);
-		free(eocd_path);
 		return 0;
 	}
 	fseek(f, 0, SEEK_END);
@@ -1426,13 +1427,11 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	{
 		fclose(f);
 		temp_remove(eocd_path);
-		free(eocd_path);
 		free(tail);
 		return 0;
 	}
 	fclose(f);
 	temp_remove(eocd_path);
-	free(eocd_path);
 	eocd_at = find_eocd(tail, tail_len);
 	if (eocd_at < 0)
 	{
@@ -1450,12 +1449,10 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	cd_path = new_tempfile();
 	if (!cd_path)
 		return 0;
-	cd_path = strdup(cd_path);
 	sprintf(range, "%lu-%lu", cd_off, cd_off + cd_size - 1);
 	if (!curl_fetch_range(url, range, cd_path, &code) || code != 206)
 	{
 		temp_remove(cd_path);
-		free(cd_path);
 		return 0;
 	}
 	/* The range is only the directory: names, not file bytes. A hit is one
@@ -1486,7 +1483,6 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 			full = new_tempfile();
 			if (full)
 			{
-				full = strdup(full);
 				tp.first_bytes = TRUE;
 				tp.gwp = gwp;
 				if ( (tp.f=fopen(full, WRITEBIN)) != NULL )
@@ -1497,12 +1493,10 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 						got = install_wanted_from_zip(gwp, full) > 0;
 				}
 				temp_remove(full);
-				free(full);
 			}
 		}
 	}
 	temp_remove(cd_path);
-	free(cd_path);
 	return got;
 }
 
@@ -1748,13 +1742,23 @@ static char *new_tempfile(void)
 		if (temp[n-1]!='\\' && temp[n-1]!='/')
 			temp[n++] = '\\';
 		strcpy(temp+n,"gwXXXXXX");
+		/* _mktemp only picks a name. The caller creates the file. */
+		if (mktemp(temp) == NULL || temp[0] == '\0')
+			return NULL;
 	#else
+		int fd;
+
+		/* mkstemp creates the file. A name from mktemp can be taken over
+		   before the caller opens it. The caller opens the name again. */
 		strcpy(temp,"/tmp/gwXXXXXX");
-	#endif
-	if (mktemp(temp) == NULL || temp[0] == '\0')
-		return NULL;
-	#ifndef _WIN32
+		fd = mkstemp(temp);
+		if (fd < 0)
+			return NULL;
+		close(fd);
 		temp_note(temp);
+		/* A fresh string. The static buffer is overwritten by the next call,
+		   and a caller that kept that pointer would delete the newer file. */
+		return strdup(temp);
 	#endif
 	return temp;
 }
@@ -1789,22 +1793,39 @@ static void temp_forget(const char *path)
 		return;
 	}
 	strcpy(tmp, "/tmp/gwlistXXXXXX");
-	if (mktemp(tmp) == NULL || tmp[0] == '\0')
 	{
-		free(tmp);
-		fclose(in);
-		return;
+		int fd = mkstemp(tmp);
+		if (fd < 0)
+		{
+			free(tmp);
+			fclose(in);
+			return;
+		}
+		close(fd);
 	}
+	/* Close the list before opening the replacement. An open fd keeps the
+	   old inode, so a rename onto that path would leave the old bytes. */
+	fclose(in);
+	in = NULL;
 	out = fopen(tmp, "w");
 	if (!out)
 	{
 		free(tmp);
-		fclose(in);
+		return;
+	}
+	in = fopen(g_temp_list, "r");
+	if (!in)
+	{
+		fclose(out);
+		remove(tmp);
+		free(tmp);
 		return;
 	}
 	while (fgets(line, sizeof(line), in))
 	{
-		size_t n = strlen(line);
+		size_t n;
+		line[sizeof(line)-1] = '\0';
+		n = strlen(line);
 		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
 			line[--n] = '\0';
 		if (strcmp(line, path) == 0)
@@ -1828,7 +1849,9 @@ static void temp_cleanup_all(void)
 		return;
 	while (fgets(line, sizeof(line), f))
 	{
-		size_t n = strlen(line);
+		size_t n;
+		line[sizeof(line)-1] = '\0';
+		n = strlen(line);
 		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
 			line[--n] = '\0';
 		if (strncmp(line, "/tmp/gw", 7) != 0)
@@ -1852,6 +1875,7 @@ static void temp_remove(const char *path)
 		return;
 	remove(path);
 	temp_forget(path);
+	free((void *)path);
 }
 #endif
 
@@ -2089,6 +2113,71 @@ static BOOL url_ends_with_zip_of(const char *s, const char *tgt)
 	if (n1==n2)
 		return TRUE;
 	return ( strchr("/?=&\\",s[n1-n2-1]) != NULL );
+}
+
+/*
+ * Filename of a link, up to '?' or '#'. The query is not part of the name:
+ * iddqd.ru links the archive as uacultra.zip?file=uacultra.wad.
+ * Returns the length copied into dest (already lowercased), or -1.
+ */
+static int url_leaf(const char *url, char *dest, int destsz)
+{
+	const char *leaf = url;
+	const char *q;
+	int k, n;
+
+	if (!url || !dest || destsz < 2)
+		return -1;
+	for (k=0; url[k]; k++)
+		if (url[k]=='/' || url[k]=='\\')
+			leaf = url+k+1;
+	q = leaf;
+	while (*q && *q!='?' && *q!='#')
+		q++;
+	n = (int)(q - leaf);
+	if (n <= 0 || n >= destsz)
+		return -1;
+	memcpy(dest, leaf, n);
+	dest[n] = '\0';
+	AnsiLower(dest);
+	return n;
+}
+
+/* 0 exact, then 1..2 for one or two characters shorter or longer.
+   -1 when the names share nothing of the basename, or differ by more. */
+static int basename_rank(const char *stem, int stem_len, const char *base, int base_len)
+{
+	int d;
+
+	if (stem_len <= 0 || base_len <= 0)
+		return -1;
+	d = stem_len - base_len;
+	if (d < -2 || d > 2)
+		return -1;
+	if (d == 0)
+		return memcmp(stem, base, base_len) ? -1 : 0;
+	if (d > 0)
+	{
+		/* Archive stem is longer. The extra characters are a prefix, a
+		   suffix, or one of each. The basename has to sit inside the stem. */
+		if (!memcmp(stem, base, base_len))
+			return d;
+		if (!memcmp(stem + d, base, base_len))
+			return d;
+		if (d == 2 && !memcmp(stem + 1, base, base_len))
+			return d;
+		return -1;
+	}
+	/* Archive stem is shorter and sits inside the basename, the same way:
+	   flush with either end, or one character in from both ends. */
+	d = -d;
+	if (!memcmp(base, stem, stem_len))
+		return d;
+	if (!memcmp(base + d, stem, stem_len))
+		return d;
+	if (d == 2 && !memcmp(base + 1, stem, stem_len))
+		return d;
+	return -1;
 }
 
 static const char *file_header(const char *fname)
@@ -2482,22 +2571,65 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 	return FALSE;
 }
 
-static void parse_page(getwad_parms *gwp, const char *fname, const char *base_url, int level)
+/* A search page (%s in the URL that was fetched) may name the archive
+   uacultra.zip, uacultrav.zip or xuacultra.zip for uacultra. A directory
+   listing has no %s and is matched by the exact filename only. */
+static int page_is_search;
+static void parse_page(getwad_parms *gwp, const char *fname, const char *base_url, int level);
+
+/* Try one link. 1 when this wad is now installed.
+   The file named by tempname belongs to the caller. This never removes it. */
+static int take_href(getwad_parms *gwp, const char *href, const char *tempname, int level)
 {
 	transfer_parms   tp;
 	inet_error_type  iet;
+	char             real_url[4096];
+
+	tp.first_bytes = TRUE;
+	tp.gwp         = gwp;
+	if ( (tp.f=fopen(tempname,WRITEBIN)) == NULL )
+	{
+		log_out(gwp,"Cannot open temp file" EOL);
+		return 0;
+	}
+	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
+	iet = inet_fetch((char *)href,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url);
+	fclose(tp.f);
+	if (gwp->please_stop || iet!=INETERR_NOERROR)
+		return 0;
+	if (handle_zip_or_wad(gwp,tempname,real_url))
+		return gwp->success ? 1 : 0;
+	/*
+	 * This appears to be an HTML file rather than a ZIP file.
+	 * Try parsing it (recursion to one level only). The followed page is a
+	 * listing of one file, so its links are taken by the exact name.
+	 */
+	if (level < 1)
+	{
+		int was_search = page_is_search;
+		log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Trying to parse it as HTML..." EOL EOL);
+		page_is_search = 0;
+		parse_page(gwp,tempname,real_url,level+1);
+		page_is_search = was_search;
+		return gwp->success ? 1 : 0;
+	}
+	log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Ignoring it..." EOL EOL);
+	return 0;
+}
+
+static void parse_page(getwad_parms *gwp, const char *fname, const char *base_url, int level)
+{
 	char             *tempname, **hrefs;
 	int              i, j, found;
 	const char       *tgt[REQ_TYPECOUNT];
-	char             real_url[4096];
+	char             leaf[MAX_HREF_SIZE+1];
+	int              order[5][64];
+	int              norder[5];
+	int              bn, rank, li;
 
 	if (handle_zip_or_wad(gwp,fname,base_url))
-	{
-		remove(fname);
 		return;
-	}
 	hrefs = find_hrefs(fname,base_url,NULL);
-	remove(fname);
 	if (!hrefs)
 	{
 		log_out(gwp,"No HREFs found" EOL EOL);
@@ -2509,7 +2641,6 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		delete_hrefs(hrefs);
 		return;
 	}
-
 	for (i=0; i<countof(tgt); i++)
 		tgt[i] = NULL;
 
@@ -2542,63 +2673,57 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 			break;
 	}
 
+	bn = (int)strlen(target_basename);
+	for (rank=0; rank<5; rank++)
+		norder[rank] = 0;
+
+	/*
+	 * A directory listing is the exact filename: the wad itself, or the zip
+	 * of that basename. A search result is ordered. Rank 0 is that same
+	 * exact name. Ranks 1 and 2 are archives one character shorter, then two.
+	 * Ranks 3 and 4 are archives one character longer, then two. Anything
+	 * that does not contain the basename is not queued.
+	 */
+	for (i=0; hrefs[i]; i++)
+	{
+		int hn, stem, slot;
+
+		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
+			continue;
+		hn = url_leaf(hrefs[i], leaf, (int)sizeof(leaf));
+		if (hn < 4)
+			continue;
+		if (!page_is_search)
+			continue;
+		if (lstrcmpi(leaf+hn-4, ".zip"))
+			continue;
+		stem = hn - 4;
+		slot = basename_rank(leaf, stem, target_basename, bn);
+		if (slot < 0)
+			continue;
+		/* Shorter names are tried before longer ones of the same distance,
+		   so a one-character-shorter archive is rank 1 and a one-character-
+		   longer archive is rank 3. */
+		if (slot > 0 && stem > bn)
+			slot += 2;
+		if (norder[slot] < 64)
+			order[slot][norder[slot]++] = i;
+	}
+
 	for (i=0; hrefs[i]; i++)
 	{
 		if (gwp->please_stop || gwp->success)
 			break;
-
 		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
 			continue;
 
-		/* A zip whose name contains the wad basename is checked by its tail
-		   first. Servers that answer 206 reveal the directory without the
-		   body. A match installs every wanted member from one full download.
-		   uacultra.zip holds uacultra.wad and does not end in that name, so
-		   the name match below never selects it. Other zips on the same
-		   index are left alone: reading every directory holds the search. */
-		{
-			const char *hu = hrefs[i];
-			const char *leaf = hu;
-			const char *q;
-			char folded[MAX_WADNAME+1];
-			int k, hn, bn;
-			for (k=0; hu[k]; k++)
-				if (hu[k]=='/' || hu[k]=='\\')
-					leaf = hu+k+1;
-			/* The filename ends at '?' or '#'. iddqd.ru links the archive as
-			   uacultra.zip?file=uacultra.wad, and the query is not part of
-			   the name. */
-			q = leaf;
-			while (*q && *q!='?' && *q!='#')
-				q++;
-			hn = (int)(q - leaf);
-			if (hn > MAX_WADNAME)
-				hn = MAX_WADNAME;
-			memcpy(folded, leaf, hn);
-			folded[hn] = '\0';
-			AnsiLower(folded);
-			bn = (int)strlen(target_basename);
-			/* The filename, not the whole URL. A query that merely mentions
-			   the name is not an archive of that wad. The filename has to
-			   start with the basename: uacultra.zip holds uacultra.wad, and
-			   btsx_e1_099e.zip holds btsx_e1_099e.wad. */
-			if (hn >= 4 && !lstrcmpi(folded+hn-4, ".zip")
-			    && bn > 0 && bn + 4 <= hn
-			    && !memcmp(folded, target_basename, bn)
-			    && probe_zip_directory(gwp, hu))
-			{
-				if (!current_still_wanted())
-				{
-					gwp->success = TRUE;
-					break;
-				}
-			}
-		}
+		/* The exact file. Both kinds of page take it. A search has already
+		   queued the same zip above; downloading it here would do it twice. */
 		found = 0;
 		for (j=0; tgt[j]; j++)
 		{
 			if (url_ends_with(hrefs[i],tgt[j]) ||
-			    url_ends_with_zip_of(hrefs[i],tgt[j]))
+			    (!page_is_search && url_ends_with_zip_of(hrefs[i],tgt[j])))
 			{
 				found = 1;
 				break;
@@ -2606,51 +2731,38 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		}
 		if (!found)
 			continue;
-
-		tp.first_bytes = TRUE;
-		tp.gwp         = gwp;
-		if ( (tp.f=fopen(tempname,WRITEBIN)) == NULL )
-		{
-			log_out(gwp,"Cannot open temp file" EOL);
-			continue;
-		}
-		SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-		iet = inet_fetch(hrefs[i],page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url);
-		fclose(tp.f);
-		if (gwp->please_stop)
-		{
-			temp_remove(tempname);
+		if (take_href(gwp, hrefs[i], tempname, level))
 			break;
-		}
-		if (iet!=INETERR_NOERROR)
+	}
+
+	/* Near names exist only on a search page, and only after the exact
+	   name missed. The tail is read first. A server that answers 206
+	   gives the directory without the body, and the archive is downloaded
+	   only when that directory names a file still wanted. A server that
+	   answers 200 is left alone: the whole body is not this wad's. */
+	if (page_is_search && !gwp->success && !gwp->please_stop)
+	{
+		for (rank=0; rank<5 && !gwp->success && !gwp->please_stop; rank++)
 		{
-			temp_remove(tempname);
-			continue;
-		}
-		if (handle_zip_or_wad(gwp,tempname,real_url))
-		{
-			temp_remove(tempname);
-			continue;
-		}
-		/*
-		 * This appears to be an HTML file rather than a ZIP file.
-		 * Try parsing it (recursion to one level only)
-		 */
-		if (level < 1)
-		{
-			log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Trying to parse it as HTML..." EOL EOL);
-			parse_page(gwp,tempname,real_url,level+1);
-		}
-		else
-		{
-			log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Ignoring it..." EOL EOL);
-			temp_remove(tempname);
+			for (li=0; li<norder[rank] && !gwp->success && !gwp->please_stop; li++)
+			{
+				const char *hu = hrefs[order[rank][li]];
+				if (probe_zip_directory(gwp, hu))
+				{
+					if (!current_still_wanted())
+					{
+						gwp->success = TRUE;
+						break;
+					}
+				}
+			}
 		}
 	}
 	delete_hrefs(hrefs);
+	temp_remove(tempname);
 }
 
-static void try_page(getwad_parms *gwp, char *page_url)
+static void try_page(getwad_parms *gwp, char *page_url, int is_search)
 {
 	transfer_parms   tp;
 	inet_error_type  iet;
@@ -2668,6 +2780,7 @@ static void try_page(getwad_parms *gwp, char *page_url)
 	if ( (tp.f=fopen(tempname,WRITEBIN)) == NULL )
 	{
 		log_out(gwp,"Cannot open temp file" EOL);
+		temp_remove(tempname);
 		return;
 	}
 	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
@@ -2678,7 +2791,11 @@ static void try_page(getwad_parms *gwp, char *page_url)
 		temp_remove(tempname);
 		return;
 	}
+	/* The fetched URL no longer contains %s: the caller already substituted
+	   the filename. is_search is taken from the template, before that. */
+	page_is_search = is_search;
 	parse_page(gwp,tempname,real_url,0);
+	temp_remove(tempname);
 }
 
 static BOOL get_next_wadname(char **pargs)
@@ -2826,7 +2943,7 @@ static void get_master_search_list(getwad_parms *gwp)
 			else if (!strcmp(buf,"http://lap.zdaemon.org/") || !strcmp(buf,"https://lap.zdaemon.org/"))
 				strcpy(buf,"https://lap.zdaemon.org/");
 			else if (!strncmp(buf,"http://doom.dogsoft.net/",23) || !strncmp(buf,"https://doom.dogsoft.net/",24))
-				continue;
+				strcpy(buf,"https://doom.dogsoft.net/getwad.php?search=%s");
 			else if (!strncmp(buf,"http://",7) && n+1 < (int)sizeof(buf)-1)
 			{
 				memmove(buf+8, buf+7, (size_t)n-7+1);
@@ -2882,11 +2999,14 @@ static void get_master_search_list(getwad_parms *gwp)
 				for (j=0; j<nmaster; j++)
 					fprintf(f,"master%03d=%s\n",j,master[j]);
 				/* The published master list does not name these. A refresh
-				   would drop them, so they are written back here. */
-				fprintf(f,"nextra=3\n");
+				   would drop them, so they are written back here.
+				   dogsoft is a search (%s). The master copy above is the
+				   same search, rewritten from the old getwad.php line. */
+				fprintf(f,"nextra=4\n");
 				fprintf(f,"extra000=https://monkey.zdaemon.org/wads/\n");
 				fprintf(f,"extra001=https://www.doomworld.com/idgames/api/api.php?action=search&type=filename&out=html&query=%%s\n");
 				fprintf(f,"extra002=https://iddqd.ru/levels?file=%%s\n");
+				fprintf(f,"extra003=https://doom.dogsoft.net/getwad.php?search=%%s\n");
 				fclose(f);
 			}
 		}
@@ -3000,7 +3120,7 @@ static void back_work(void *pv)
 					    !has_replaceable_param(temp_spage))
 						strcat(temp_spage,"%s");
 					sprintf(search_page, temp_spage, tgt[j]);
-					try_page(gwp,search_page);
+					try_page(gwp, search_page, has_replaceable_param(spages[i]));
 					if (gwp->success || gwp->please_stop)
 						goto GETOUT;
 				}
@@ -3073,7 +3193,8 @@ static void back_work(void *pv)
 					if (!hrefs) continue;
 					for (i=0; hrefs[i]; i++)
 					{
-						try_page(gwp,hrefs[i]);
+						/* A page found by the search engine is itself a search. */
+						try_page(gwp, hrefs[i], 1);
 						if (gwp->success || gwp->please_stop)
 						{
 							delete_hrefs(hrefs);

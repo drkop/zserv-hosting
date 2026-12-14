@@ -56,7 +56,7 @@ typedef int (WINAPI *inet_transresetprocptr)(void *);
 typedef int (WINAPI *inet_statusprocptr)(void *, inet_status_type, int, int, char *, unsigned, unsigned);
 
 /* 1 when the server returned 206 for this range and the body is in outpath.
-   0 when the server ignored the range, refused it, or sent the whole file. */
+   0 otherwise. outpath is left in place either way; the caller removes it. */
 int curl_fetch_range(const char *url, const char *range,
                       const char *outpath, long *http_code);
 

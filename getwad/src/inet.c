@@ -1154,6 +1154,7 @@ struct range_sink {
 	size_t cap;
 	curl_off_t seen;
 	time_t moved;
+	long code;
 };
 
 /* A range probe asks for the tail or the directory, never the whole archive.
@@ -1178,11 +1179,33 @@ static int range_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 	return (time(NULL) - s->moved) >= STALL_SECS;
 }
 
+/* The status line arrives before the body. A probe only wants 206. Anything
+   else is already a miss, so the body is not read: a server that ignores
+   Range would otherwise send the whole archive before the miss is known. */
+static size_t range_header(char *ptr, size_t size, size_t nmemb, void *cookie)
+{
+	struct range_sink *s = (struct range_sink *)cookie;
+	size_t n = size * nmemb;
+	if (n >= 12 && !memcmp(ptr, "HTTP/", 5))
+	{
+		const char *p = ptr;
+		while (*p && *p != ' ')
+			p++;
+		while (*p == ' ')
+			p++;
+		s->code = atol(p);
+	}
+	return n;
+}
+
 static size_t range_write(char *ptr, size_t size, size_t nmemb, void *cookie)
 {
 	struct range_sink *s = (struct range_sink *)cookie;
 	size_t n = size * nmemb;
 	if (n == 0)
+		return 0;
+	/* 0 means the status line has not arrived yet. */
+	if (s->code != 0 && s->code != 206)
 		return 0;
 	if (s->got + n > s->cap)
 		return 0;
@@ -1223,6 +1246,7 @@ int curl_fetch_range(const char *url, const char *range,
 	sink.got = 0;
 	sink.seen = 0;
 	sink.moved = 0;
+	sink.code = 0;
 	/* The caller asks for the tail or the directory, a few dozen kilobytes.
 	   A server that ignores Range and sends the whole archive is stopped here
 	   instead of filling the disk. The caller then treats it as a miss.
@@ -1230,6 +1254,8 @@ int curl_fetch_range(const char *url, const char *range,
 	sink.cap = 2000000;
 	curl_easy_setopt(h, CURLOPT_URL, url);
 	curl_easy_setopt(h, CURLOPT_RANGE, range);
+	curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, range_header);
+	curl_easy_setopt(h, CURLOPT_HEADERDATA, &sink);
 	curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, range_write);
 	curl_easy_setopt(h, CURLOPT_WRITEDATA, &sink);
 	curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
@@ -1245,11 +1271,10 @@ int curl_fetch_range(const char *url, const char *range,
 		curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
 	curl_easy_cleanup(h);
 	*http_code = code;
+	/* The file stays. The caller removes it and drops the name from its list.
+	   Removing it here would leave that name behind. */
 	if (res != CURLE_OK || code != 206)
-	{
-		remove(outpath);
 		return 0;
-	}
 	return 1;
 }
 
