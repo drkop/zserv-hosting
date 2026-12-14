@@ -27,8 +27,10 @@
 # marked crontab block without touching other jobs. --force replaces the
 # manager in ~/bin. getwad is built or downloaded when it is missing, and
 # again when getwad.version in this tree or in the release is newer than the
-# copy already installed. The same version is left in place. bfg_training.wad
-# and sounds_.wad are copied only when that name is not already in wads/.
+# copy already installed. The same version is left in place. The published
+# getwad is a static binary, so it does not need the host's libcurl or a
+# particular glibc. bfg_training.wad and sounds_.wad are copied only when
+# that name is not already in wads/.
 # A manager whose MANAGER_VERSION changed restarts a daemon that is already
 # running. The same version leaves that process alone. Server sessions stay
 # either way.
@@ -148,7 +150,8 @@ EOF
     fi
 }
 
-# A checkout compiles getwad. The curl installer has no sources and downloads it.
+# A checkout compiles getwad against the system libcurl. The curl installer
+# has no sources and downloads the static binary from the release.
 build_getwad_from_tree() {
     local root built
     root="$1"

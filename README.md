@@ -65,7 +65,7 @@ cd zserv-hosting
 
 Run it again whenever you like. An example config you already have is kept, the crontab block is rewritten, and your other crontab lines stay. `~/bin` is added to `PATH` in `~/.profile` for new login shells. The first time, if `zserv` is absent, the manager downloads the latest `zserv*_linux26.tgz`.
 
-`bfg_training.wad` and `sounds_.wad` land in `wads/` only when that name is not already there. `getwad` is installed when `bin/getwad` is missing, and replaced when `getwad.version` in the release is newer than the copy you have. The same version stays.
+`bfg_training.wad` and `sounds_.wad` land in `wads/` only when that name is not already there. `getwad` is installed when `bin/getwad` is missing, and replaced when `getwad.version` in the release is newer than the copy you have. The same version stays. The published `getwad` is one static file. It does not use the libcurl or the glibc on the machine that runs it.
 
 If `~/bin/zserv_manager.sh` is already a different script, the installer stops. `--force` replaces it. When `MANAGER_VERSION` in the new file differs from the one that was installed, and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. The previous script stays beside the new one as `zserv_manager.sh.<old>`:
 
@@ -119,7 +119,7 @@ The number after the name is that server's `-port`. A line above the list names 
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
-`update-getwad` reads the release GitHub marks latest and replaces `getwad` and `getwad.ini` together when that release's `getwad.version` is newer than the copy you have. Both files are the build of `getwad/` published with that release. When the release API refuses the lookup, the message includes the reason and the command retries a few times before it stops.
+`update-getwad` reads the release GitHub marks latest and replaces `getwad` and `getwad.ini` together when that release's `getwad.version` is newer than the copy you have. Both files are the build of `getwad/` published with that release. The binary is static. When the release API refuses the lookup, the message includes the reason and the command retries a few times before it stops.
 
 ## Where things go
 

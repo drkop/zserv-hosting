@@ -275,7 +275,10 @@ static int skt_open(SOCKET *s0, char *host, int port)
 		skt_close(&s);
 		return 4;
 	}
-	if (connect(s,(LPSOCKADDR)&sa,sizeof(sa)))
+	/* musl's connect wants struct sockaddr *. glibc accepts the
+	   sockaddr_in pointer without a cast. LPSOCKADDR is the Win32 name
+	   for that pointer and is not the POSIX type. */
+	if (connect(s,(struct sockaddr *)&sa,sizeof(sa)))
 	{
 		skt_close(&s);
 		return 3;

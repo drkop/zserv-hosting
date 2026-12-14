@@ -23,7 +23,14 @@ jobs:
           test "$tag" = "$file"
 
       - name: Build getwad
-        run: make -C getwad
+        run: |
+          # musl, so the binary does not need the runner's glibc. curl, libressl
+          # and zlib are built static by the Makefile and linked into the file.
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          make -C getwad static
+          # A dynamic section would mean it still needs a host library.
+          ! readelf -d getwad/getwad | grep -q NEEDED
 
       - name: Pack the release
         run: |
