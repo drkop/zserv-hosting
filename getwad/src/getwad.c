@@ -1386,10 +1386,11 @@ static long find_eocd(const unsigned char *tail, unsigned long len)
 	return -1;
 }
 
-/* 1 when the zip's directory names a file still on the wanted list.
-   The body is not downloaded here. 0 when the server will not serve the
-   directory, or the directory names nothing we still need. */
-static int zip_directory_lists_wanted(const char *url)
+/* 1 when the zip's directory names a file still on the wanted list and
+   those members were installed from one download of the archive. 0 when
+   the server will not serve the directory, the directory names nothing
+   still wanted, or the download did not install a member. */
+static int probe_zip_directory(getwad_parms *gwp, const char *url)
 {
 	char *eocd_path, *cd_path, range[64];
 	long  code = 0;
@@ -1397,7 +1398,7 @@ static int zip_directory_lists_wanted(const char *url)
 	FILE *f;
 	unsigned long cd_size, cd_off, tail_len = 0;
 	long eocd_at;
-	int holds = 0;
+	int got = 0;
 
 	eocd_path = new_tempfile();
 	if (!eocd_path)
@@ -1457,12 +1458,13 @@ static int zip_directory_lists_wanted(const char *url)
 		free(cd_path);
 		return 0;
 	}
-	/* Names only. The caller downloads the archive once it knows a wanted
-	   file is in there, and that download is the one with a progress line. */
+	/* The range is only the directory: names, not file bytes. A hit is one
+	   download of the archive, then every still-wanted member is installed. */
 	{
 		unsigned char *blob;
 		unsigned long blen;
 		FILE *cf = fopen(cd_path, "rb");
+		int holds = 0;
 		if (cf)
 		{
 			fseek(cf, 0, SEEK_END);
@@ -1474,10 +1476,34 @@ static int zip_directory_lists_wanted(const char *url)
 			free(blob);
 			fclose(cf);
 		}
+		if (holds > 0)
+		{
+			char *full;
+			transfer_parms tp;
+			inet_error_type iet;
+			char real_url[4096];
+			log_out(gwp, "CENTRAL DIRECTORY LISTS WANTED FILES" EOL);
+			full = new_tempfile();
+			if (full)
+			{
+				full = strdup(full);
+				tp.first_bytes = TRUE;
+				tp.gwp = gwp;
+				if ( (tp.f=fopen(full, WRITEBIN)) != NULL )
+				{
+					iet = inet_fetch((char *)url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, real_url);
+					fclose(tp.f);
+					if (iet == INETERR_NOERROR)
+						got = install_wanted_from_zip(gwp, full) > 0;
+				}
+				temp_remove(full);
+				free(full);
+			}
+		}
 	}
 	temp_remove(cd_path);
 	free(cd_path);
-	return holds > 0;
+	return got;
 }
 
 static int current_still_wanted(void)
@@ -2524,10 +2550,50 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		if (!enable_ftp && IS_FTP_URL(hrefs[i]))
 			continue;
 
-		/* Download a link whose name is one of the files we asked for.
-		   A big index has hundreds of other zips. Reading each directory
-		   to see what is inside holds the search on that one page, so a
-		   differently named archive is left alone. */
+		/* A zip whose name contains the wad basename is checked by its tail
+		   first. Servers that answer 206 reveal the directory without the
+		   body. A match installs every wanted member from one full download.
+		   uacultra.zip holds uacultra.wad and does not end in that name, so
+		   the name match below never selects it. Other zips on the same
+		   index are left alone: reading every directory holds the search. */
+		{
+			const char *hu = hrefs[i];
+			const char *leaf = hu;
+			const char *q;
+			char folded[MAX_WADNAME+1];
+			int k, hn, bn;
+			for (k=0; hu[k]; k++)
+				if (hu[k]=='/' || hu[k]=='\\')
+					leaf = hu+k+1;
+			/* The filename ends at '?' or '#'. iddqd.ru links the archive as
+			   uacultra.zip?file=uacultra.wad, and the query is not part of
+			   the name. */
+			q = leaf;
+			while (*q && *q!='?' && *q!='#')
+				q++;
+			hn = (int)(q - leaf);
+			if (hn > MAX_WADNAME)
+				hn = MAX_WADNAME;
+			memcpy(folded, leaf, hn);
+			folded[hn] = '\0';
+			AnsiLower(folded);
+			bn = (int)strlen(target_basename);
+			/* The filename, not the whole URL. A query that merely mentions
+			   the name is not an archive of that wad. The filename has to
+			   start with the basename: uacultra.zip holds uacultra.wad, and
+			   btsx_e1_099e.zip holds btsx_e1_099e.wad. */
+			if (hn >= 4 && !lstrcmpi(folded+hn-4, ".zip")
+			    && bn > 0 && bn + 4 <= hn
+			    && !memcmp(folded, target_basename, bn)
+			    && probe_zip_directory(gwp, hu))
+			{
+				if (!current_still_wanted())
+				{
+					gwp->success = TRUE;
+					break;
+				}
+			}
+		}
 		found = 0;
 		for (j=0; tgt[j]; j++)
 		{

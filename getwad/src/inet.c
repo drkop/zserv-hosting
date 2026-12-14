@@ -885,33 +885,40 @@ typedef struct
 
 /* How long a transfer may sit without a new byte before it is treated as
    stuck. A slow transfer that keeps receiving is left alone, however long
-   it takes. There is no overall time limit. */
+   it takes. There is no overall time limit. The window starts at the first
+   byte: a connect that has not delivered anything yet is not a stall. */
 #define STALL_SECS 30
 
 struct stall_state {
 	curl_off_t bytes;
 	time_t     moved;
+	int        seen_data;
 };
 
 static struct stall_state g_stall;
 
 static void stall_reset(void)
 {
-	g_stall.bytes = -1;
-	g_stall.moved = time(NULL);
+	g_stall.bytes = 0;
+	g_stall.moved = 0;
+	g_stall.seen_data = 0;
 }
 
-/* 1 when nothing has arrived for STALL_SECS. The byte count moving, even
-   by one, starts the window over. */
+/* 1 when bytes have arrived and then nothing new for STALL_SECS. The byte
+   count moving, even by one, starts the window over. A count that is still
+   zero has not started the window. */
 static int stall_check(curl_off_t now_bytes)
 {
 	time_t now = time(NULL);
-	if (now_bytes != g_stall.bytes)
+	if (now_bytes > 0 && now_bytes != g_stall.bytes)
 	{
 		g_stall.bytes = now_bytes;
 		g_stall.moved = now;
+		g_stall.seen_data = 1;
 		return 0;
 	}
+	if (!g_stall.seen_data)
+		return 0;
 	return (now - g_stall.moved) >= STALL_SECS;
 }
 
@@ -1158,13 +1165,16 @@ static int range_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 	(void) dltotal;
 	(void) ultotal;
 	(void) ulnow;
-	/* Same rule as a full download: bytes moving means it is alive. */
-	if (dlnow != s->seen)
+	/* Same rule as a full download. The window starts at the first byte, so
+	   a range that is still connecting is not stopped here. */
+	if (dlnow > 0 && dlnow != s->seen)
 	{
 		s->seen = dlnow;
 		s->moved = time(NULL);
 		return 0;
 	}
+	if (s->seen <= 0)
+		return 0;
 	return (time(NULL) - s->moved) >= STALL_SECS;
 }
 
@@ -1211,8 +1221,8 @@ int curl_fetch_range(const char *url, const char *range,
 	}
 	sink.f = f;
 	sink.got = 0;
-	sink.seen = -1;
-	sink.moved = time(NULL);
+	sink.seen = 0;
+	sink.moved = 0;
 	/* The caller asks for the tail or the directory, a few dozen kilobytes.
 	   A server that ignores Range and sends the whole archive is stopped here
 	   instead of filling the disk. The caller then treats it as a miss.

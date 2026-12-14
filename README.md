@@ -189,7 +189,7 @@ Write wad names in lowercase in `-iwad`, `-file` and `optional_wads`. `zserv` op
 | `heretic.wad`, `heretic1.wad` | `blasphem.wad` is downloaded. Point `-iwad` at that name, or put the real Heretic IWAD in place: zserv only loads Blasphemer under its own name |
 | `blasphem.wad` | Blasphemer, installed as `blasphem.wad` |
 | `hexen.wad`, `strife.wad` and their expansions | listed in the summary. No finished free IWAD |
-| anything else | GetWAD searches the public wad indexes, including the idgames filename search. One search is given every name still missing. A `.zip` link is read from its tail when the server sends a partial body. If that directory lists names still missing, the archive is downloaded once and every matching `.wad` is installed. |
+| anything else | GetWAD searches the public wad indexes, including the idgames filename search. One search is given every name still missing. A `.zip` whose filename starts with that basename is read from its tail when the server sends a partial body. If that directory lists names still missing, the archive is downloaded once and every matching `.wad` is installed. |
 
 Commercial Doom IWADs stay yours to supply. When `doom.wad` or `doom1.wad` is missing, the manager fetches `freedoom1.wad` and gives `doom.wad` a second directory entry for that same file, a hard link, so `-iwad doom.wad` opens an ordinary file. `doom2.wad` works the same way with `freedoom2.wad`. Drop the real wad on top of `doom.wad` when you have it. `freedoom1.wad` stays, and your own file under the commercial name stays too. A symlink left there by an older version becomes this hard link on the next run.
 
