@@ -22,6 +22,30 @@ real crontab.
 If the container is not running, start the existing one. Do not invent a
 second sandbox while `zserv-deb13` is available.
 
+## A getwad version bump bumps the manager
+
+`getwad/VERSION` and `MANAGER_VERSION` in `zserv_manager.sh` move together.
+When you change `getwad/VERSION`, raise `MANAGER_VERSION` in the same change,
+one patch step, unless that change already raised it. The release tag is
+`v<MANAGER_VERSION>`, and the release job refuses a tag that does not match
+the script.
+
+## Tests run the code in the tree
+
+Build and run the sources in this checkout. A binary, script, or ini copied
+into the sandbox earlier is stale. The exception is a test whose subject is
+an upgrade: that one starts from the old version on purpose.
+
+## Wad files come from the manager
+
+A test does not download a wad itself, and it does not copy a wad into
+`wads/` to stand in for a download. `start` and `restart` fetch every name
+in `-iwad`, `-file` and `optional_wads` through the manager, which calls
+`getwad` for anything that is not a FreeDoom or Blasphemer file. Put the
+server configs in place, leave `wads/` empty of those names, and run
+`zserv_manager.sh`. The file that lands in `wads/` is the one the manager
+fetched. A wad you downloaded beside the test does not count.
+
 ## Docs describe the current behavior
 
 README and the docs are instructions for someone using the project as it is

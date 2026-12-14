@@ -940,7 +940,13 @@ static int curl_status_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, c
 static size_t curl_transfer_cb(char *ptr, size_t size, size_t nmemb, void *clientp)
 {
 	inet_to_curl_bridge *p = (inet_to_curl_bridge *) clientp;
-	return ( p->transf(p->inet_cookie, (unsigned char *)ptr, (int)(size * nmemb)) > 0 ) ? nmemb : 0;
+	size_t n = size * nmemb;
+	/* The return is bytes taken, the same as range_write. Returning nmemb
+	   told curl the whole block was stored when only nmemb bytes were, so
+	   the rest was written past the FILE buffer. */
+	if (n == 0)
+		return 0;
+	return ( p->transf(p->inet_cookie, (unsigned char *)ptr, (int)n) > 0 ) ? n : 0;
 }
 
 static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr transf, inet_statusprocptr stf,
