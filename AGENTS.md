@@ -1,5 +1,11 @@
 # zserv-hosting
 
+These rules apply only while the open workspace root is this directory,
+`zserv-hosting`. A sibling directory with its own `AGENTS.md` is a
+different project. Do not read its rules, do not follow them, and do not
+edit its files from here. A task that names both projects says so; until
+then, stay inside this tree.
+
 ## Tests run in the Debian 13 sandbox
 
 Do not test this project on the host. The host is Ubuntu and is not the
