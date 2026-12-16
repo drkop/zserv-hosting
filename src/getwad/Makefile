@@ -27,7 +27,8 @@ CFLAGS  ?= -O2 -Wall -D__64_BIT__=1 \
 	-Wno-discarded-qualifiers -Wno-unused-function \
 	-Wno-maybe-uninitialized -Wno-deprecated-declarations \
 	-Wno-restrict
-CPPFLAGS += -Isrc
+SOURCE_DIR := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))src
+CPPFLAGS += -I$(SOURCE_DIR)
 LDFLAGS ?=
 
 # Debian keeps the shared library under /usr/lib/<triplet>/. Oracle Linux,
@@ -49,12 +50,13 @@ MUSL_PREFIX     ?= /tmp/getwad-musl
 # musl-gcc is a wrapper. The real compiler is what it names after -specs.
 MUSL_CC         := musl-gcc
 
-SRCS = src/getwade.c src/getwad.c src/inet.c src/base64.c src/unzip.c src/misc.c
+SRCS := $(addprefix $(SOURCE_DIR)/,getwade.c getwad.c inet.c base64.c unzip.c misc.c)
+HEADERS := $(wildcard $(SOURCE_DIR)/*.h $(SOURCE_DIR)/curl/*.h)
 
 .PHONY: all clean static
 all: getwad
 
-getwad: $(SRCS)
+getwad: $(SRCS) $(HEADERS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $(SRCS) $(LDFLAGS) -lz -lpthread $(CURL_LIB)
 
 # One file. No NEEDED entries, so it starts on a machine whose glibc is older

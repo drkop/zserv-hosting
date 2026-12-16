@@ -5,17 +5,15 @@
 # From the release GitHub marks latest:
 #   curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
 #
-# From a git checkout, where this file sits next to the templates:
-#   ./zserv_manager_install.sh
+# From the root of a git checkout:
+#   ./src/zserv_manager_install.sh
 #
 # curl | bash never copies its own text. The pipe is already consumed by the
 # time a script could read $0, so that would save an empty file. This script
 # downloads zserv_manager.sh (and the other release files) instead.
 #
-# A checkout has the files beside it, so those are copied and getwad is built
-# from getwad/. A piped copy has no neighbours and no sources: every file comes
-# from releases/latest/download/<file>, and a missing file stops the install.
-# There is no fallback between the two.
+# A checkout uses src/ and templates/; an unpacked release has flat assets
+# beside this script. A piped copy fetches the individual release assets.
 #
 # GitHub's "latest" is a flag, not a tag. releases/latest/download/<file>
 # follows it. releases/download/latest/<file> is a 404 and is not used.
@@ -23,14 +21,13 @@
 # zserv itself is not in the release. After the manager is in place this script
 # asks it to run update-zserv, which downloads the linux26 build from ZDaemon.
 #
-# Repeat runs keep an example config that already exists, and replace the
+# Repeat runs keep the existing sample configurations and markers, and replace the
 # marked crontab block without touching other jobs. --force replaces the
 # manager in ~/bin. getwad is built or downloaded when it is missing, and
 # again when getwad.version in this tree or in the release is newer than the
 # copy already installed. The same version is left in place. The published
 # getwad is a static binary, so it does not need the host's libcurl or a
-# particular glibc. bfg_training.wad and sounds_.wad are copied only when
-# that name is not already in wads/.
+# particular glibc. The manager fetches the configured game WADs at start.
 # A manager whose MANAGER_VERSION changed restarts a daemon that is already
 # running. The same version leaves that process alone. Server sessions stay
 # either way.
@@ -62,8 +59,7 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
-# Directory of this file when it is a real file. Empty for curl | bash,
-# where $0 is a pipe and has no neighbours to copy.
+# Resolve the installer independently of the caller's working directory.
 script_root() {
     local path dir
     [[ -f "$0" ]] || return 0
@@ -73,6 +69,20 @@ script_root() {
     esac
     dir="$(dirname "$path")"
     ( cd "$dir" && pwd )
+}
+
+checkout_root() {
+    local dir="$1" root
+    [[ -n "$dir" && "${dir##*/}" == src ]] || return 0
+    root="${dir%/src}"
+    # The release's getwad is a file, while the checkout has a source directory.
+    [[ -d "$dir/getwad" || ( ! -f "$dir/getwad" && -d "$root/templates" ) ]] || return 0
+    [[ -f "$root/src/$MANAGER_NAME" && -f "$root/src/getwad/Makefile" &&
+        -f "$root/src/getwad/src/getwad.c" && -f "$root/src/getwad/VERSION" &&
+        -f "$root/templates/server/template.cfg" && -f "$root/templates/server/template.rsp" &&
+        -f "$root/examples/servers/coop/coop.cfg" && -f "$root/examples/servers/coop/coop.rsp" &&
+        -f "$root/templates/getwad/getwad.ini" ]] || die "Incomplete checkout at ${root}"
+    printf '%s\n' "$root"
 }
 
 # One file of the release marked latest. curl -fsSL follows the redirect to the
@@ -153,29 +163,31 @@ EOF
 # A checkout compiles getwad against the system libcurl. The curl installer
 # has no sources and downloads the static binary from the release.
 build_getwad_from_tree() {
-    local root built
-    root="$1"
-    [[ -n "$root" && -f "${root}/getwad/Makefile" && -f "${root}/getwad/src/getwad.c" ]] || return 1
+    local root="$1" tmp
     need_cmd make
     need_cmd cc
-    info "🛠️  Building getwad from ${root}/getwad"
-    make -C "${root}/getwad" \
-        || die "getwad failed to build. Install a C compiler, make, libcurl, and the zlib headers (Debian: zlib1g-dev)."
-    built="${root}/getwad/getwad"
-    [[ -x "$built" && -s "$built" ]] || die "getwad build produced no binary"
-    install -m 755 "$built" "$GETWAD_BIN"
-    if [[ -f "${root}/getwad/getwad.ini" ]]; then
-        cp -p -- "${root}/getwad/getwad.ini" "${BINDIR}/getwad.ini"
+    info "🛠️  Building getwad from ${root}/src/getwad"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/zserv-getwad-build.XXXXXX")"
+    if ! make -C "$tmp" -f "$root/src/getwad/Makefile" ||
+        ! install -m 755 "$tmp/getwad" "$GETWAD_BIN"; then
+        rm -rf -- "$tmp"
+        die "getwad failed to build or install. Check the destination and install a C compiler, make, libcurl and the zlib headers."
     fi
-    if [[ -f "${root}/getwad/VERSION" ]]; then
-        tr -d '[:space:]' <"${root}/getwad/VERSION" >"${BINDIR}/getwad.version"
-        printf '\n' >>"${BINDIR}/getwad.version"
-    fi
+    rm -rf -- "$tmp"
+    install -m 644 "$root/templates/getwad/getwad.ini" "${BINDIR}/getwad.ini"
+    install -m 644 "$root/src/getwad/VERSION" "${BINDIR}/getwad.version"
     info "✅ getwad built from the checkout at ${GETWAD_BIN}"
 }
 
 install_getwad_from_release() {
-    local tmp ver
+    local bundle="$1" tmp ver
+    if [[ -n "$bundle" ]]; then
+        install -m 755 "$bundle/getwad" "$GETWAD_BIN"
+        install -m 644 "$bundle/getwad.ini" "${BINDIR}/getwad.ini"
+        install -m 644 "$bundle/getwad.version" "${BINDIR}/getwad.version"
+        info "✅ getwad installed at ${GETWAD_BIN}"
+        return
+    fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX")"
     fetch "getwad" "$tmp"
     install -m 755 "$tmp" "$GETWAD_BIN"
@@ -192,53 +204,23 @@ install_getwad_from_release() {
     info "✅ getwad installed at ${GETWAD_BIN}"
 }
 
-place_templates() {
-    local root
-    root="$1"
-    mkdir -p "${CFGDIR}/example" "$WADDIR"
-    if [[ ! -e "${CFGDIR}/example/example.cfg" ]]; then
-        if [[ -n "$root" ]]; then
-            cp -p -- "${root}/template.cfg" "${CFGDIR}/example/example.cfg"
-        else
-            fetch "template.cfg" "${CFGDIR}/example/example.cfg"
-        fi
-        info "  example config: ${CFGDIR}/example/example.cfg"
-    else
-        info "  example config already present, left in place"
+place_server_sample() {
+    local name="$1" source="$2" asset="$3" dir ext dest
+    dir="${CFGDIR}/${name}"
+    mkdir -p -- "$dir"
+    # Set the default before completing the pair, so an active daemon sees
+    # a disabled sample. Preserve the operator's intent on a reinstall.
+    if [[ ! -e "$dir/$name.cfg" && ! -e "$dir/$name.rsp" && ! -e "$dir/nostart" ]]; then
+        : >"$dir/nostart"
     fi
-    if [[ ! -e "${CFGDIR}/example/example.rsp" ]]; then
-        if [[ -n "$root" ]]; then
-            cp -p -- "${root}/template.rsp" "${CFGDIR}/example/example.rsp"
+    for ext in cfg rsp; do
+        dest="$dir/$name.$ext"
+        if [[ -e "$dest" ]]; then
+            info "  ${dest} already present, left in place"
+        elif [[ -n "$source" ]]; then
+            cp -p -- "$source/$asset.$ext" "$dest"
         else
-            fetch "template.rsp" "${CFGDIR}/example/example.rsp"
-        fi
-        info "  example response file: ${CFGDIR}/example/example.rsp"
-    else
-        info "  example response file already present, left in place"
-    fi
-    # Keep the example from auto-starting until the operator removes this marker.
-    if [[ ! -e "${CFGDIR}/example/nostart" && ! -e "${CFGDIR}/example/.example-reviewed" ]]; then
-        : >"${CFGDIR}/example/nostart"
-    fi
-}
-
-# These two files ship with the installer and do not change between releases.
-# A name already in wads/ is the operator's copy, so it is not downloaded again.
-place_bundled_wads() {
-    local root wad dest
-    root="$1"
-    mkdir -p "$WADDIR"
-    for wad in bfg_training.wad sounds_.wad; do
-        dest="${WADDIR}/${wad}"
-        if [[ -s "$dest" ]]; then
-            info "  ${wad} already present, left in place"
-            continue
-        fi
-        if [[ -n "$root" && -f "${root}/${wad}" ]]; then
-            cp -p -- "${root}/${wad}" "$dest"
-            info "  ${wad}"
-        else
-            fetch "$wad" "$dest"
+            fetch "$asset.$ext" "$dest"
         fi
     done
 }
@@ -262,16 +244,17 @@ version_gt() {
 }
 
 # True when getwad has to be built or downloaded. A missing binary, or a
-# missing version stamp, always does. A checkout compares getwad/VERSION in
-# the tree. A release compares the small getwad.version file, so the binary
+# missing version stamp, always does. A local install compares its version
+# file. A remote install fetches getwad.version, so the binary
 # is downloaded only when that version is newer than the installed one.
 getwad_needs_install() {
-    local root="$1" have="" offered="" page
+    local version_file="$1" have="" offered="" page
     [[ -x "$GETWAD_BIN" ]] || return 0
     have="$(installed_getwad_version || true)"
     [[ -n "$have" ]] || return 0
-    if [[ -n "$root" && -f "${root}/getwad/VERSION" ]]; then
-        offered="$(tr -d '[:space:]' <"${root}/getwad/VERSION")"
+    if [[ -n "$version_file" ]]; then
+        offered="$(tr -d '[:space:]' <"$version_file")"
+        [[ -n "$offered" ]] || die "GetWAD version is empty: ${version_file}"
         version_gt "$offered" "$have"
         return
     fi
@@ -365,7 +348,7 @@ restart_daemon_if_version_changed() {
 }
 
 install_all() {
-    local force root target previous
+    local force dir root bundle="" manager_dir="" templates="" coop_dir="" wad_version="" target previous
     force="${1:-}"
     root=""
     target="${USERBIN}/${MANAGER_NAME}"
@@ -379,28 +362,43 @@ install_all() {
         need_cmd "$cmd"
     done
 
-    root="$(script_root || true)"
-    if [[ -n "$root" && -f "${root}/template.cfg" && -f "${root}/${MANAGER_NAME}" ]]; then
+    dir="$(script_root)"
+    root="$(checkout_root "$dir")"
+    if [[ -n "$root" ]]; then
+        manager_dir="$root/src"
+        templates="$root/templates/server"
+        coop_dir="$root/examples/servers/coop"
+        wad_version="$root/src/getwad/VERSION"
         info "🛠️  Installing from the checkout at ${root}"
+    elif [[ -n "$dir" && -f "$dir/$MANAGER_NAME" ]]; then
+        local asset
+        for asset in template.cfg template.rsp coop.cfg coop.rsp getwad getwad.ini getwad.version; do
+            [[ -s "$dir/$asset" ]] || die "Incomplete release: missing ${dir}/${asset}"
+        done
+        bundle="$dir"
+        manager_dir="$dir"
+        templates="$dir"
+        coop_dir="$dir"
+        wad_version="$dir/getwad.version"
+        info "🛠️  Installing from the unpacked release at ${bundle}"
     else
         info "🛠️  Installing from ${LATEST_BASE}/"
-        root=""
     fi
 
-    mkdir -p "$USERBIN" "$BINDIR" "$CFGDIR" "$WADDIR" "$LOGDIR" "$RUNDIR" "${CFGDIR}/example"
-    previous="$(install_manager "$root" "$force" "$target")"
-    place_templates "$root"
-    place_bundled_wads "$root"
+    mkdir -p "$USERBIN" "$BINDIR" "$CFGDIR" "$WADDIR" "$LOGDIR" "$RUNDIR"
+    previous="$(install_manager "$manager_dir" "$force" "$target")"
+    place_server_sample example "$templates" template
+    place_server_sample coop "$coop_dir" coop
 
     # Missing binary, or a newer getwad.version than the one recorded beside
     # the installed copy. --force still replaces the manager. It does not by
     # itself download getwad again when the version is the same.
-    if getwad_needs_install "$root"; then
+    if getwad_needs_install "$wad_version"; then
         if [[ -n "$root" ]]; then
             build_getwad_from_tree "$root" \
                 || die "A checkout install builds getwad from source. Install a C compiler, make, libcurl, and the zlib headers (Debian: zlib1g-dev)."
         else
-            install_getwad_from_release
+            install_getwad_from_release "$bundle"
         fi
     else
         info "✅ getwad $(installed_getwad_version) already installed"
@@ -412,7 +410,9 @@ install_all() {
 
     # zserv comes from ZDaemon, not from this release. The manager knows how.
     if [[ ! -x "$ZSERV_BIN" ]]; then
-        "$target" update-zserv
+        INSTALL_DIR="$INSTALL_DIR" USERBIN="$USERBIN" BINDIR="$BINDIR" CFGDIR="$CFGDIR" \
+            WADDIR="$WADDIR" LOGDIR="$LOGDIR" RUNDIR="$RUNDIR" ZSERV_BIN="$ZSERV_BIN" \
+            "$target" update-zserv
     else
         info "✅ zserv binary already present — skipping download (use 'update-zserv' to refresh it)"
     fi
@@ -424,11 +424,19 @@ install_all() {
 Install finished.
   manager:   ${target}
   data:      ${INSTALL_DIR}
-  example:   ${CFGDIR}/example/   (auto-start is off until you remove nostart)
-  iwad:      freedoom2.wad is fetched into ${WADDIR}/ when the example is started
+  example:   ${CFGDIR}/example/
+  coop:      ${CFGDIR}/coop/
+  game WADs: the manager fetches missing files into ${WADDIR}/ before launching a game server
 
-Next:
+Try the cooperative server (use a free port in coop.rsp):
+  ${target} enable coop
   ${target} status
+  ${target} disable coop
+
+If coop was explicitly stopped, resume it after enabling it:
+  ${target} start coop
+
+More commands:
   ${target} help
   ${target} update
 EOF

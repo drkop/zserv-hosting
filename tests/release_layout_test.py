@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Check the core release contract using a static GetWAD built from this checkout."""
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "scripts" / "package-release.sh"
+SOURCES = {
+    "zserv_manager.sh": ROOT / "src/zserv_manager.sh",
+    "zserv_manager_install.sh": ROOT / "src/zserv_manager_install.sh",
+    "template.cfg": ROOT / "templates/server/template.cfg",
+    "template.rsp": ROOT / "templates/server/template.rsp",
+    "coop.cfg": ROOT / "examples/servers/coop/coop.cfg",
+    "coop.rsp": ROOT / "examples/servers/coop/coop.rsp",
+    "getwad.ini": ROOT / "templates/getwad/getwad.ini",
+    "getwad.version": ROOT / "src/getwad/VERSION",
+    "getwad-COPYING": ROOT / "src/getwad/COPYING",
+    "LICENSE": ROOT / "LICENSE",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+    print(f"ok  {message}")
+
+
+def main(binary):
+    version = re.search(r'^MANAGER_VERSION="([0-9.]+)"$', SOURCES["zserv_manager.sh"].read_text(), re.M)[1]
+    tag = f"v{version}"
+    archive_name = f"zserv-hosting-{tag}.tar.gz"
+    sources = {**SOURCES, "getwad": binary}
+    with tempfile.TemporaryDirectory(prefix="zserv-package-") as temp:
+        work = Path(temp)
+        output = work / "release"
+        subprocess.run(["bash", PACKAGE, tag, binary, output], cwd=work, check=True)
+        names = {path.name for path in output.iterdir()}
+        require(names == set(sources) | {archive_name, "SHA256SUMS"},
+                "the release contains only the core allow-list")
+        for name, source in sources.items():
+            require((output / name).read_bytes() == source.read_bytes(), f"{name} matches its source")
+        checksum_lines = (output / "SHA256SUMS").read_text().splitlines()
+        checksums = dict(line.split("  ", 1)[::-1] for line in checksum_lines)
+        require(set(checksums) == names - {"SHA256SUMS"}, "checksums cover every release asset")
+        for name, digest in checksums.items():
+            require(hashlib.sha256((output / name).read_bytes()).hexdigest() == digest, f"checksum matches {name}")
+        with tarfile.open(output / archive_name) as archive:
+            members = [member for member in archive.getmembers() if not member.isdir()]
+            require({member.name for member in members} == {f"zserv-hosting/{name}" for name in sources},
+                    "the archive has the same core assets, including coop, and omits WADs, web files and tests")
+            for member in members:
+                name = Path(member.name).name
+                require(member.isfile() and archive.extractfile(member).read() == (output / name).read_bytes(),
+                        f"archive asset matches {name}")
+                if name.endswith(".sh") or name == "getwad":
+                    require(bool(member.mode & 0o111), f"{name} is executable in the archive")
+
+        for bad_tag, dest, reason in [("v0.0.0", work / "bad", "mismatched tag"),
+                                      (tag, output, "nonempty output directory")]:
+            result = subprocess.run(["bash", PACKAGE, bad_tag, binary, dest], capture_output=True, text=True)
+            require(result.returncode != 0, f"packaging rejects a {reason}")
+        require(os.access(output / "zserv_manager_install.sh", os.X_OK), "the standalone installer is executable")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: release_layout_test.py <freshly-built-static-getwad>")
+    main(Path(sys.argv[1]).resolve())

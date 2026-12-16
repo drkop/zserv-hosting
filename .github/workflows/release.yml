@@ -3,7 +3,6 @@ name: release
 on:
   push:
     tags:
-      # Glob, not a regex. v1.2.3 matches. getwad-v2.9.1 does not, so it cannot become "latest".
       - "v[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
@@ -15,36 +14,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag must match MANAGER_VERSION
+      - name: Check release tag and shell syntax
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          file=$(sed -n 's/^MANAGER_VERSION="\([0-9.]*\)"$/\1/p' zserv_manager.sh)
-          test -n "$file"
-          test "$tag" = "$file"
+          version=$(sed -n 's/^MANAGER_VERSION="\([0-9.]*\)"$/\1/p' src/zserv_manager.sh)
+          test -n "$version"
+          test "$GITHUB_REF_NAME" = "v$version"
+          for script in src/*.sh scripts/*.sh; do bash -n "$script"; done
 
       - name: Build getwad
         run: |
-          # musl, so the binary does not need the runner's glibc. curl, libressl
-          # and zlib are built static by the Makefile and linked into the file.
           sudo apt-get update
-          sudo apt-get install -y musl-tools
-          make -C getwad static
-          # A dynamic section would mean it still needs a host library.
-          ! readelf -d getwad/getwad | grep -q NEEDED
+          sudo apt-get install -y musl-tools libcurl4-openssl-dev
+          mkdir -p "$RUNNER_TEMP/getwad-build"
+          make -C "$RUNNER_TEMP/getwad-build" -f "$GITHUB_WORKSPACE/src/getwad/Makefile" static
 
       - name: Pack the release
         run: |
-          stage="$RUNNER_TEMP/zserv-hosting"
-          mkdir -p "$stage"
-          cp zserv_manager.sh zserv_manager_install.sh template.cfg template.rsp bfg_training.wad sounds_.wad LICENSE README.md "$stage/"
-          install -m 755 getwad/getwad "$stage/getwad"
-          cp getwad/COPYING "$stage/getwad-COPYING"
-          cp getwad/VERSION "$stage/getwad.version"
-          cp getwad/getwad.ini "$stage/getwad.ini"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/zserv-hosting-${GITHUB_REF_NAME}.tar.gz" zserv-hosting
-          ( cd "$stage" && sha256sum zserv_manager.sh template.cfg template.rsp bfg_training.wad sounds_.wad getwad ) > "$RUNNER_TEMP/SHA256SUMS"
-          # install and update-getwad fetch these one by one. The archive stays for a manual unpack.
-          cp "$stage/template.cfg" "$stage/template.rsp" "$stage/bfg_training.wad" "$stage/sounds_.wad" "$stage/getwad" "$stage/getwad.version" "$stage/getwad.ini" "$stage/zserv_manager.sh" "$stage/zserv_manager_install.sh" "$RUNNER_TEMP/"
+          python3 tests/release_layout_test.py "$RUNNER_TEMP/getwad-build/getwad"
+          bash scripts/package-release.sh "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/getwad-build/getwad" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS
 
       - name: Publish
         uses: softprops/action-gh-release@v2
@@ -54,23 +44,10 @@ jobs:
           # published after a newer one. legacy keeps the highest vX.Y.Z.
           make_latest: legacy
           body: |
-            Files are published individually so zserv_manager_install.sh can fetch each one.
-            The archive is the same set, packed for a manual download.
-            getwad stays under getwad-COPYING.
+            Install the core manager and GetWAD from the release assets, or unpack the archive
+            and run zserv_manager_install.sh. Review getwad-COPYING for GetWAD's license.
 
             curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
-            The installer downloads zserv_manager.sh and the other files from releases/latest/download/. That follows the release marked latest. releases/download/latest/ is a 404 and is not used.
-            zserv_manager.sh has no install command. update-self checks this release's tag before replacing the installed script through a temp file.
           files: |
-            ${{ runner.temp }}/zserv-hosting-${{ github.ref_name }}.tar.gz
-            ${{ runner.temp }}/SHA256SUMS
-            ${{ runner.temp }}/template.cfg
-            ${{ runner.temp }}/template.rsp
-            ${{ runner.temp }}/bfg_training.wad
-            ${{ runner.temp }}/sounds_.wad
-            ${{ runner.temp }}/getwad
-            ${{ runner.temp }}/getwad.version
-            ${{ runner.temp }}/getwad.ini
-            ${{ runner.temp }}/zserv_manager.sh
-            ${{ runner.temp }}/zserv_manager_install.sh
+            ${{ runner.temp }}/release/*
           fail_on_unmatched_files: true

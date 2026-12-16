@@ -1,11 +1,21 @@
 # Runtime files if the manager is pointed at the checkout.
-bin/
-cfg/
-logs/
-log/
-run/
-# Built GetWAD binary. Sources stay tracked; release artifacts do not.
-/getwad/getwad
+/bin/
+/cfg/
+/wads/
+/logs/
+/log/
+/run/
+/web-cfg/
+
+# Build products and local Python caches.
+/build/
+/dist/
+/src/getwad/getwad
+__pycache__/
+*.pyc
+*.wad
+*.pk3
+*.pk7
 *.log
 *.gz
 *~

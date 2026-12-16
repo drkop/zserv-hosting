@@ -102,7 +102,7 @@ int PASCAL WinMain(HINSTANCE hinstance, HINSTANCE hprevinst, LPSTR cmdline, int 
 #include "getwad.h"
 #include "misc.h"
 
-/* Defined in getwad.c. Removes every /tmp/gw* this process created. */
+/* Defined in getwad.c. Cleans this process's staging directory. */
 void getwad_temp_on_signal(int sig);
 
 int main(int ac, char *av[])

@@ -6,6 +6,27 @@ different project. Do not read its rules, do not follow them, and do not
 edit its files from here. A task that names both projects says so; until
 then, stay inside this tree.
 
+## Repository layout
+
+- Put implementation files under `src/`. Keep a component's build file and
+  version with its sources. Put release and maintenance scripts under `scripts/`.
+- Keep production defaults in `templates/`, reusable samples in `examples/`,
+  tests in `tests/`, and references and decisions in `docs/`. Use English in
+  code, configuration comments, documentation and repository instructions.
+- Separate checked-in inputs from generated files and deployed state. Keep
+  builds in `build/` or a temporary directory, release artifacts in `dist/`
+  or a staging directory, and live configurations in the installation tree.
+  Keep game WADs, local configuration and credentials out of Git and release
+  artifacts. Generate test fixtures inside the test environment.
+- When moving a file, update its consumers together: the installer, updater,
+  workflow, test commands, links and examples. Prefer one source of truth for
+  defaults and layout, and preserve the names of installed commands and
+  public release assets unless the change includes a migration.
+- Build releases from an explicit list of files in `scripts/package-release.sh`.
+  The core release contains the manager, installer, server templates, the
+  coop sample and GetWAD. Keep the web application and its assets checkout-only
+  until the packaging decision in `docs/web-decisions.md` changes.
+
 ## Tests run in the Debian 13 sandbox
 
 Do not test this project on the host. The host is Ubuntu and is not the
@@ -30,15 +51,15 @@ second sandbox while `zserv-deb13` is available.
 
 ## The manager version follows the manager
 
-`MANAGER_VERSION` in `zserv_manager.sh` is the manager's own version. Raise it
-one patch step in the same change that edits `zserv_manager.sh` or
-`zserv_manager_install.sh`, unless that change already raised it. A change
-that touches only `getwad/`, the docs, or the bundled wads does not.
+`MANAGER_VERSION` in `src/zserv_manager.sh` is the manager's own version.
+Raise it one patch step in the same change that edits `src/zserv_manager.sh`
+or `src/zserv_manager_install.sh`, unless that change already raised it. A
+change that touches only GetWAD sources or documentation does not.
 
-`getwad/VERSION` is independent. When that file changes, raise
+`src/getwad/VERSION` is independent. When that file changes, raise
 `MANAGER_VERSION` as well, one patch step, unless this change already raised
 it. The release tag is `v<MANAGER_VERSION>`, and the release job refuses a
-tag that does not match the script. The tag is not `getwad/VERSION`.
+tag that does not match the script.
 
 ## Tests run the code in the tree
 
@@ -53,7 +74,7 @@ A test does not download a wad itself, and it does not copy a wad into
 in `-iwad`, `-file` and `optional_wads` through the manager, which calls
 `getwad` for anything that is not a FreeDoom or Blasphemer file. Put the
 server configs in place, leave `wads/` empty of those names, and run
-`zserv_manager.sh`. The file that lands in `wads/` is the one the manager
+`src/zserv_manager.sh`. The file that lands in `wads/` is the one the manager
 fetched. A wad you downloaded beside the test does not count.
 
 ## Docs describe the current behavior

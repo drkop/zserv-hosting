@@ -50,6 +50,10 @@
 #else
 	#include <stdlib.h>
 	#include <ctype.h>
+	#include <dirent.h>
+	#include <errno.h>
+	#include <signal.h>
+	#include <sys/file.h>
 	#define BOOL        int
 	#define TRUE        (1)
 	#define FALSE       (0)
@@ -71,22 +75,20 @@
 	 */
 	static char             g_ini_buf[MAX_PATH+1];
 	static const char      *g_ini_name = g_ini_buf;
-	/*
-	 * new_tempfile() creates the file with mkstemp and returns a private copy of
-	 * its name. The caller frees that copy. The file is removed on the normal
-	 * path. A signal kills the process before that remove, so the name is
-	 * also written here and unlinked from the handler. The list lives under
-	 * the temp directory, next to the gw* files it names.
-	 */
-	static const char      *g_temp_list = "/tmp/getwad-temps.lst";
-	static void temp_note(const char *path);
-	static void temp_forget(const char *path);
-	static void temp_cleanup_all(void);
+	/* Per destination, under an exclusive lock. The signal handler uses only
+	 * stable paths and async-signal-safe operations. */
+	#define TEMP_SLOTS 16
+	static char g_temp_dir[MAX_PATH+40];
+	static volatile sig_atomic_t g_temp_dir_active;
+	static char g_temp_paths[TEMP_SLOTS][MAX_PATH+56];
+	static volatile sig_atomic_t g_temp_active[TEMP_SLOTS];
+	static int g_temp_lock = -1;
 	static void temp_remove(const char *path);
 #endif
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -98,8 +100,8 @@
 #include "misc.h"
 #define MAX_WADNAME     63
 #define MAX_PREDEF      100
-/* Passed to inet_fetch, which no longer treats it as a deadline. A transfer
-   ends when its byte count stops moving, not when a clock runs out. */
+/* No legacy FTP read watchdog. HTTP and range requests enforce inactivity
+   limits in inet.c rather than an overall transfer deadline. */
 #define TRANSFER_LIMIT  0
 #define MAX_HREFS       8191
 #define MAX_HREF_SIZE   1023
@@ -218,7 +220,7 @@ static void lowercase_copy(char *dest, const char *src, int destsz)
 static char *make_outname(const char *dirname, const char *fname)
 {
 	int n;
-	static char temp[MAX_PATH+1];
+	static char temp[2*MAX_PATH+2];
 	char leaf[MAX_PATH+1];
 
 	/* Local change (not upstream 2.9): installed names are lowercase so
@@ -553,6 +555,7 @@ static BOOL add_check2(const char *url)
  */
 #define MAX_WANTED 64
 static char wanted_name[MAX_WANTED][MAX_WADNAME+1];
+static int  wanted_installed[MAX_WANTED];
 static int  wanted_count;
 static char install_ext[8][8];
 static int  install_ext_count;
@@ -1117,16 +1120,18 @@ static void log_out(getwad_parms *gwp,const char *msg)
 
 #endif
 
-/*
- * Returns TRUE if the file was found, and FALSE otherwise. If
- * there was an error, it will also set an error message.
- */
 static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
+		const char *fname_extracted, int case_sensitive, int discard_path, char **s);
+static char *new_tempfile(void);
+
+static BOOL zip_extract_to(const char *zipname, const char *fname_in_zip,
 		const char *fname_extracted, int case_sensitive, int discard_path, char **s)
 {
 	unzFile     uzf;
+	unz_file_info member;
 	FILE        *fout;
 	int         n;
+	uint64_t    written = 0;
 	char        buf[2048];
 	static char errstr[512+2*MAX_PATH];
 
@@ -1144,7 +1149,8 @@ static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
 		*s = errstr;
 		return FALSE;
 	}
-	if (unzOpenCurrentFile(uzf) != UNZ_OK )
+	if (unzGetCurrentFileInfo(uzf,&member,NULL,0,NULL,0,NULL,0) != UNZ_OK ||
+	    unzOpenCurrentFile(uzf) != UNZ_OK)
 	{
 		unzClose(uzf);
 		sprintf(errstr,"Cannot open file \"%s\" in the downloaded zip file." EOL
@@ -1184,8 +1190,9 @@ static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
 			sprintf(errstr,"Cannot write to \"%s\"",fname_extracted);
 			goto DEEP_SHIT;
 		}
+		written += (unsigned)n;
 	}
-	if (unzCloseCurrentFile(uzf) != UNZ_OK)
+	if (unzCloseCurrentFile(uzf) != UNZ_OK || written != member.uncompressed_size)
 	{
 		unzClose(uzf);
 		fclose(fout);
@@ -1197,8 +1204,13 @@ static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
 		*s = errstr;
 		return FALSE;
 	}
-	fclose(fout);
 	unzClose(uzf);
+	if (fclose(fout) != 0)
+	{
+		remove(fname_extracted);
+		*s = "Cannot finish writing extracted file" EOL;
+		return FALSE;
+	}
 	#if !_WIN32
 		chmod(fname_extracted,S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH);
 	#endif
@@ -1230,6 +1242,7 @@ static void remember_wanted(const char *args)
 	int i;
 
 	wanted_count = 0;
+	memset(wanted_installed, 0, sizeof(wanted_installed));
 	if (!args || !*args)
 		return;
 	if ( (copy=strdup(args)) == NULL )
@@ -1258,7 +1271,16 @@ static int wanted_index(const char *leaf)
 		if (leaf[i]=='/' || leaf[i]=='\\')
 			base = leaf+i+1;
 	for (i=0; i<wanted_count; i++)
-		if (!lstrcmpi(wanted_name[i], base))
+		if (!wanted_installed[i] && !lstrcmpi(wanted_name[i], base))
+			return i;
+	return -1;
+}
+
+static int installed_index(const char *name)
+{
+	int i;
+	for (i=0; i<wanted_count; i++)
+		if (wanted_installed[i] && !lstrcmpi(wanted_name[i], name))
 			return i;
 	return -1;
 }
@@ -1303,7 +1325,7 @@ static int install_wanted_from_zip(getwad_parms *gwp, const char *zipname)
 		log_out(gwp, "INSTALLED ");
 		log_out(gwp, wanted_name[idx]);
 		log_out(gwp, EOL);
-		wanted_name[idx][0] = '\0';
+		wanted_installed[idx] = 1;
 		n++;
 	} while (unzGoToNextFile(uzf) == UNZ_OK);
 	unzClose(uzf);
@@ -1323,8 +1345,6 @@ static int install_wanted_from_zip(getwad_parms *gwp, const char *zipname)
  * header value "bytes=-65557".
  */
 static char *new_tempfile(void);
-static int zip_holds_wanted(const char *zipname);
-static int install_wanted_from_zip(getwad_parms *gwp, const char *zipname);
 int WINAPI page_transfer(void *cookie, unsigned char *buf, int n);
 int WINAPI transfer_reset(void *cookie);
 int WINAPI page_status(void *cookie, inet_status_type ns, int ut, int ne,
@@ -1491,8 +1511,7 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 				if ( (tp.f=fopen(full, WRITEBIN)) != NULL )
 				{
 					iet = inet_fetch((char *)url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, real_url);
-					fclose(tp.f);
-					if (iet == INETERR_NOERROR)
+					if (fclose(tp.f) == 0 && iet == INETERR_NOERROR)
 						got = install_wanted_from_zip(gwp, full) > 0;
 				}
 				temp_remove(full);
@@ -1501,41 +1520,6 @@ static int probe_zip_directory(getwad_parms *gwp, const char *url)
 	}
 	temp_remove(cd_path);
 	return got;
-}
-
-static int current_still_wanted(void)
-{
-	int i;
-	for (i=0; i<wanted_count; i++)
-		if (wanted_name[i][0] && !lstrcmpi(wanted_name[i], target_wadname))
-			return 1;
-	return 0;
-}
-
-/* How many still-wanted names this zip's directory contains. */
-static int zip_holds_wanted(const char *zipname)
-{
-	unzFile uzf;
-	char    member[512];
-	int     n = 0;
-
-	if ( (uzf=unzOpen(zipname)) == NULL )
-		return 0;
-	if (unzGoToFirstFile(uzf) != UNZ_OK)
-	{
-		unzClose(uzf);
-		return 0;
-	}
-	do
-	{
-		member[0] = '\0';
-		if (unzGetCurrentFileInfo(uzf,NULL,member,sizeof(member)-1,NULL,0,NULL,0) != UNZ_OK)
-			continue;
-		if (wanted_index(member) >= 0)
-			n++;
-	} while (unzGoToNextFile(uzf) == UNZ_OK);
-	unzClose(uzf);
-	return n;
 }
 
 int WINAPI page_transfer(void *cookie,unsigned char *buf,int n)
@@ -1554,7 +1538,7 @@ int WINAPI page_transfer(void *cookie,unsigned char *buf,int n)
 		while (off < n)
 		{
 			ssize_t w = write(tp->fd, buf+off, (size_t)(n-off));
-			if (w < 0)
+			if (w <= 0)
 				return 0;
 			off += (int)w;
 		}
@@ -1575,8 +1559,8 @@ int WINAPI transfer_reset(void *cookie)
 		return (lseek(tp->fd, 0, SEEK_SET) >= 0 && ftruncate(tp->fd, 0) == 0);
 	if (tp->f)
 	{
-		rewind(tp->f);
-		return (fflush(tp->f)==0);
+		return fflush(tp->f) == 0 && fseek(tp->f, 0, SEEK_SET) == 0 &&
+		       ftruncate(fileno(tp->f), 0) == 0;
 	}
 	return 0;
 }
@@ -1764,135 +1748,115 @@ static char *new_tempfile(void)
 		if (mktemp(temp) == NULL || temp[0] == '\0')
 			return NULL;
 	#else
-		int fd;
-
-		/* mkstemp creates the file. A name from mktemp can be taken over
-		   before the caller opens it. The caller opens the name again. */
-		strcpy(temp,"/tmp/gwXXXXXX");
-		fd = mkstemp(temp);
-		if (fd < 0)
+		int fd, i;
+		char *path;
+		sigset_t signals, previous;
+		for (i=0; i<TEMP_SLOTS && g_temp_active[i]; i++)
+			;
+		if (i == TEMP_SLOTS || !g_temp_dir_active)
 			return NULL;
-		close(fd);
-		temp_note(temp);
-		/* A fresh string. The static buffer is overwritten by the next call,
-		   and a caller that kept that pointer would delete the newer file. */
-		return strdup(temp);
+		sigemptyset(&signals);
+		sigaddset(&signals, SIGINT);
+		sigaddset(&signals, SIGTERM);
+		sigprocmask(SIG_BLOCK, &signals, &previous);
+		snprintf(g_temp_paths[i], sizeof(g_temp_paths[i]), "%s/gwXXXXXX", g_temp_dir);
+		fd = mkstemp(g_temp_paths[i]);
+		path = NULL;
+		if (fd >= 0)
+		{
+			close(fd);
+			path = strdup(g_temp_paths[i]);
+			if (path)
+				g_temp_active[i] = 1;
+			else
+				unlink(g_temp_paths[i]);
+		}
+		sigprocmask(SIG_SETMASK, &previous, NULL);
+		return path;
 	#endif
 	return temp;
 }
 
 #ifndef _WIN32
-static void temp_note(const char *path)
+static int temp_begin(void)
 {
-	FILE *f;
-	if (!path || path[0] == '\0')
-		return;
-	f = fopen(g_temp_list, "a");
-	if (!f)
-		return;
-	fprintf(f, "%s\n", path);
-	fclose(f);
-}
+	char lock_path[MAX_PATH+40];
+	struct dirent *entry;
+	struct stat st;
+	DIR *dir;
+	int ok = 0;
+	sigset_t signals, previous;
 
-static void temp_forget(const char *path)
-{
-	FILE *in, *out;
-	char line[MAX_PATH+2];
-	char *tmp;
-	if (!path || path[0] == '\0')
-		return;
-	in = fopen(g_temp_list, "r");
-	if (!in)
-		return;
-	tmp = malloc(MAX_PATH+16);
-	if (!tmp)
+	/* The manager takes the same lock for updates to this destination. */
+	snprintf(lock_path, sizeof(lock_path), "%s/.zserv-wad.lock", wad_dir);
+	snprintf(g_temp_dir, sizeof(g_temp_dir), "%s/.getwad-download", wad_dir);
+	g_temp_lock = open(lock_path, O_WRONLY|O_CREAT|O_NOFOLLOW, 0600);
+	if (g_temp_lock < 0)
+		return 0;
+	if (flock(g_temp_lock, LOCK_EX) != 0)
+		goto done;
+	if (lstat(g_temp_dir, &st) == 0)
 	{
-		fclose(in);
-		return;
+		if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))
+			goto done;
+		dir = opendir(g_temp_dir);
+		if (!dir)
+			goto done;
+		while ((entry = readdir(dir)) != NULL)
+			if (strlen(entry->d_name) == 8 && !strncmp(entry->d_name, "gw", 2))
+				unlinkat(dirfd(dir), entry->d_name, 0);
+		closedir(dir);
+		if (rmdir(g_temp_dir) != 0)
+			goto done;
 	}
-	strcpy(tmp, "/tmp/gwlistXXXXXX");
+	else if (errno != ENOENT)
+		goto done;
+
+	sigemptyset(&signals);
+	sigaddset(&signals, SIGINT);
+	sigaddset(&signals, SIGTERM);
+	sigprocmask(SIG_BLOCK, &signals, &previous);
+	if (mkdir(g_temp_dir, 0700) == 0)
+		ok = g_temp_dir_active = 1;
+	sigprocmask(SIG_SETMASK, &previous, NULL);
+done:
+	if (!ok)
 	{
-		int fd = mkstemp(tmp);
-		if (fd < 0)
-		{
-			free(tmp);
-			fclose(in);
-			return;
-		}
-		close(fd);
+		close(g_temp_lock);
+		g_temp_lock = -1;
 	}
-	/* Close the list before opening the replacement. An open fd keeps the
-	   old inode, so a rename onto that path would leave the old bytes. */
-	fclose(in);
-	in = NULL;
-	out = fopen(tmp, "w");
-	if (!out)
-	{
-		free(tmp);
-		return;
-	}
-	in = fopen(g_temp_list, "r");
-	if (!in)
-	{
-		fclose(out);
-		remove(tmp);
-		free(tmp);
-		return;
-	}
-	while (fgets(line, sizeof(line), in))
-	{
-		size_t n;
-		line[sizeof(line)-1] = '\0';
-		n = strlen(line);
-		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
-			line[--n] = '\0';
-		if (strcmp(line, path) == 0)
-			continue;
-		if (line[0] == '\0')
-			continue;
-		fprintf(out, "%s\n", line);
-	}
-	fclose(in);
-	fclose(out);
-	rename(tmp, g_temp_list);
-	free(tmp);
+	return ok;
 }
 
 static void temp_cleanup_all(void)
 {
-	FILE *f;
-	char line[MAX_PATH+2];
-	f = fopen(g_temp_list, "r");
-	if (!f)
-		return;
-	while (fgets(line, sizeof(line), f))
+	int i;
+	for (i=0; i<TEMP_SLOTS; i++)
 	{
-		size_t n;
-		line[sizeof(line)-1] = '\0';
-		n = strlen(line);
-		while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r'))
-			line[--n] = '\0';
-		if (strncmp(line, "/tmp/gw", 7) != 0)
-			continue;
-		(remove)(line);
+		if (g_temp_active[i])
+			unlink(g_temp_paths[i]);
+		g_temp_active[i] = 0;
 	}
-	fclose(f);
-	(remove)(g_temp_list);
+	if (g_temp_dir_active)
+		rmdir(g_temp_dir);
+	g_temp_dir_active = 0;
 }
 
 void getwad_temp_on_signal(int sig)
 {
-	(void)sig;
 	temp_cleanup_all();
-	_exit(143);
+	_exit(128+sig);
 }
 
 static void temp_remove(const char *path)
 {
+	int i;
 	if (!path || path[0] == '\0')
 		return;
-	remove(path);
-	temp_forget(path);
+	if (unlink(path) == 0 || errno == ENOENT)
+		for (i=0; i<TEMP_SLOTS; i++)
+			if (g_temp_active[i] && !strcmp(g_temp_paths[i], path))
+				g_temp_active[i] = 0;
 	free((void *)path);
 }
 #endif
@@ -2230,9 +2194,132 @@ static const char *target_name(req_type tt)
 	                        target_basename;
 }
 
-static const char *copy_file(const char *infile,const char *outfile)
+static uint32_t wad_le32(const unsigned char *p)
 {
-	int     nread;
+	return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+}
+
+/* A raw transfer can end cleanly without a Content-Length. Check the actual
+ * directory and every data lump before putting a .wad under its final name. */
+static int valid_wad(const char *path)
+{
+	struct stat st;
+	unsigned char buf[16];
+	uint32_t count, directory, offset, length;
+	int ok = 0;
+	FILE *f = fopen(path, READBIN);
+	if (!f)
+		return -1;
+	if (fstat(fileno(f), &st) != 0)
+	{
+		fclose(f);
+		return -1;
+	}
+	if (st.st_size < 12 || fread(buf, 1, 12, f) != 12 ||
+	    (memcmp(buf, "IWAD", 4) && memcmp(buf, "PWAD", 4)))
+		goto done;
+	count = wad_le32(buf+4);
+	directory = wad_le32(buf+8);
+	if (directory < 12 || (uint64_t)directory + (uint64_t)count*16 > (uint64_t)st.st_size)
+		goto done;
+	if (fseek(f, directory, SEEK_SET))
+	{
+		ok = -1;
+		goto done;
+	}
+	while (count--)
+	{
+		if (fread(buf, 1, sizeof(buf), f) != sizeof(buf))
+			goto done;
+		offset = wad_le32(buf);
+		length = wad_le32(buf+4);
+		if (length && (offset < 12 || (uint64_t)offset + length > (uint64_t)st.st_size))
+			goto done;
+	}
+	ok = 1;
+done:
+	if (ferror(f))
+		ok = -1;
+	fclose(f);
+	return ok;
+}
+
+/* A ZIP can supply another requested WAD without supplying the current one.
+   Only a verified target on disk can turn that into success. */
+static int target_wad_ready(void)
+{
+	return installed_index(target_wadname) >= 0 &&
+	       valid_wad(make_outname(wad_dir,target_wadname)) == 1;
+}
+
+static int target_found_in_probe(void)
+{
+	/* For a bare name, follow the same preference as ZIP extraction. A
+	 * probe cannot satisfy a request for the archive itself. */
+	static const req_type types[] = { REQ_PK3, REQ_PK7, REQ_WAD, REQ_DEH, REQ_BEX };
+	unsigned i;
+	if (target_type == REQ_ZIP)
+		return 0;
+	if (target_type == REQ_WAD)
+		return target_wad_ready();
+	if (target_type != REQ_UNSPECIFIED)
+		return installed_index(target_name(target_type)) >= 0;
+	for (i=0; i<countof(types); i++)
+		if (installed_index(target_name(types[i])) >= 0)
+			return 1;
+	return 0;
+}
+
+static const char *publish_file(const char *part, const char *dest)
+{
+	const char *ext = strrchr(dest, '.');
+	struct stat st;
+	if (stat(part, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0)
+		return "Empty or unreadable download" EOL;
+	if (ext && !lstrcmpi(ext, ".wad") && valid_wad(part) != 1)
+		return "Incomplete or invalid Doom WAD" EOL;
+	if (ext && !lstrcmpi(ext, ".pk7") && memcmp(file_header(part), "7z\xbc\xaf", 4))
+		return "Invalid PK7 file" EOL;
+	if (ext && (!lstrcmpi(ext, ".zip") || !lstrcmpi(ext, ".pk3")))
+	{
+		unzFile zip = unzOpen(part);
+		if (!zip)
+			return "Incomplete or invalid ZIP file" EOL;
+		unzClose(zip);
+	}
+	if (rename(part, dest) != 0)
+		return "Cannot publish downloaded file" EOL;
+	return NULL;
+}
+
+static BOOL zip_extract(const char *zipname, const char *fname_in_zip,
+		const char *dest, int case_sensitive, int discard_path, char **s)
+{
+#if _WIN32
+	return zip_extract_to(zipname, fname_in_zip, dest, case_sensitive, discard_path, s);
+#else
+	char *part = new_tempfile();
+	BOOL ok = FALSE;
+	if (!part)
+	{
+		*s = "Cannot create temporary output file" EOL;
+		return FALSE;
+	}
+	if (zip_extract_to(zipname, fname_in_zip, part, case_sensitive, discard_path, s))
+	{
+		const char *error = publish_file(part, dest);
+		*s = (char *)error;
+		ok = (error == NULL);
+	}
+	temp_remove(part);
+	return ok;
+#endif
+}
+
+static const char *copy_file_to(const char *infile,const char *outfile)
+{
+	size_t  nread;
+	int ok;
 	FILE    *fin, *fout;
 	char    buf[8192];
 
@@ -2243,12 +2330,9 @@ static const char *copy_file(const char *infile,const char *outfile)
 		fclose(fin);
 		return "Cannot write output file" EOL;
 	}
-	for (;;)
+	while ((nread = fread(buf,1,sizeof(buf),fin)) != 0)
 	{
-		nread = (int) fread(buf,1,sizeof(buf),fin);
-		if (nread<=0)
-			break;
-		if (nread != (int) fwrite(buf,1,nread,fout))
+		if (nread != fwrite(buf,1,nread,fout))
 		{
 			fclose(fin);
 			fclose(fout);
@@ -2256,9 +2340,31 @@ static const char *copy_file(const char *infile,const char *outfile)
 			return "Cannot write WAD file" EOL;
 		}
 	}
-	fclose(fout);
+	ok = !ferror(fin);
+	if (fclose(fout) != 0)
+		ok = 0;
 	fclose(fin);
-	return NULL;
+	if (ok)
+		return NULL;
+	remove(outfile);
+	return "Cannot finish copying WAD file" EOL;
+}
+
+static const char *copy_file(const char *infile,const char *outfile)
+{
+#if _WIN32
+	return copy_file_to(infile, outfile);
+#else
+	/* The source is already a closed transfer file in our staging directory. */
+	return publish_file(infile, outfile);
+#endif
+}
+
+static void log_rejected_candidate(getwad_parms *gwp)
+{
+	if (gwp->please_stop)
+		return;
+	log_out(gwp, "Candidate did not install the requested file; continuing search." EOL);
 }
 
 static int filesize(const char *fname)
@@ -2386,7 +2492,7 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 				int got;
 				log_out(gwp,"Opening ZIP file...");
 				got = install_wanted_from_zip(gwp, fname);
-				if (got > 0 && !current_still_wanted())
+			if (got > 0 && target_wad_ready())
 				{
 					log_out(gwp,"SUCCESS!" EOL EOL "WAD FILE INSTALLED." EOL);
 					gwp->success = TRUE;
@@ -2419,7 +2525,6 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 							log_out(gwp,errmsg);
 							log_out(gwp,EOL EOL);
 						}
-						remove(outname);
 						continue;
 					}
 
@@ -2628,10 +2733,13 @@ static int take_href(getwad_parms *gwp, const char *href, const char *tempname, 
 	{
 		if (probe_zip_directory(gwp, href))
 		{
-			if (!current_still_wanted())
+			if (target_found_in_probe())
+			{
 				gwp->success = TRUE;
-			return gwp->success ? 1 : 0;
+				return 1;
+			}
 		}
+		log_rejected_candidate(gwp);
 		return 0;
 	}
 
@@ -2646,12 +2754,20 @@ static int take_href(getwad_parms *gwp, const char *href, const char *tempname, 
 	}
 	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
 	iet = inet_fetch((char *)href,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url_buf);
-	close(tp.fd);
+	if (close(tp.fd))
+		iet = INETERR_CANNOTREAD;
 	tp.fd = -1;
 	if (gwp->please_stop || iet!=INETERR_NOERROR)
+	{
+		log_rejected_candidate(gwp);
 		return 0;
+	}
 	if (handle_zip_or_wad(gwp,tempname,real_url_buf))
+	{
+		if (!gwp->success)
+			log_rejected_candidate(gwp);
 		return gwp->success ? 1 : 0;
+	}
 	/*
 	 * This appears to be an HTML file rather than a ZIP file.
 	 * Try parsing it (recursion to one level only). The followed page is a
@@ -2800,13 +2916,16 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 	temp_remove(tempname);
 }
 
+/* A transport error or a rejected file leaves success false; only
+   installation ends the search for the current name. */
 static void try_page(getwad_parms *gwp, char *page_url, int is_search)
 {
 	transfer_parms   tp;
 	inet_error_type  iet;
 	char             *tempname;
 
-	if (!enable_ftp && IS_FTP_URL(page_url))
+	gwp->success = FALSE;
+	if (gwp->please_stop || (!enable_ftp && IS_FTP_URL(page_url)))
 		return;
 	if ( (tempname=new_tempfile()) == NULL )
 	{
@@ -2825,11 +2944,13 @@ static void try_page(getwad_parms *gwp, char *page_url, int is_search)
 	}
 	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
 	iet = inet_fetch(page_url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, real_url_buf);
-	close(tp.fd);
+	if (close(tp.fd))
+		iet = INETERR_CANNOTREAD;
 	tp.fd = -1;
 	if (iet!=INETERR_NOERROR || gwp->please_stop)
 	{
 		temp_remove(tempname);
+		log_rejected_candidate(gwp);
 		return;
 	}
 	/* The fetched URL no longer contains %s: the caller already substituted
@@ -2954,7 +3075,8 @@ static void get_master_search_list(getwad_parms *gwp)
 		}
 		SendMessage(gwp->hpb,PBM_SETPOS,0,0);
 		iet = inet_fetch(master_pages[i], page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, NULL);
-		fclose(tp.f);
+		if (fclose(tp.f))
+			iet = INETERR_CANNOTREAD;
 		if (gwp->please_stop)
 		{
 			temp_remove(tempname);
@@ -3093,7 +3215,8 @@ static void back_work(void *pv)
 	{
 		char temp_dir[MAX_PATH+1];
 
-		get_master_search_list(gwp);
+		if (GetPrivateProfileInt(g_ini_section,"refresh_master",1,g_ini_name))
+			get_master_search_list(gwp);
 		strcpy(temp_dir,wad_dir);
 		read_params(temp_dir,TRUE);
 	}
@@ -3106,7 +3229,7 @@ static void back_work(void *pv)
 			sprintf(search_page,"SEARCHING FOR %s..." EOL EOL, target_name(target_type) );
 			log_out(gwp,search_page);
 
-			if (target_type==REQ_WAD && !current_still_wanted())
+			if (target_type==REQ_WAD && target_wad_ready())
 			{
 				/* An earlier archive already held this name. Say so here,
 				   the same way a search that installs it says so. */
@@ -3119,6 +3242,15 @@ static void back_work(void *pv)
 				continue;
 			}
 			gwp->success = FALSE;
+#if !_WIN32
+			if (target_type==REQ_WAD)
+			{
+				const char *dest = make_outname(wad_dir, target_wadname);
+				struct stat st;
+				if (stat(dest, &st) == 0 && S_ISREG(st.st_mode) && valid_wad(dest) == 0)
+					unlink(dest);
+			}
+#endif
 			if (getwad_version==1)
 			{
 				npages = npredef;
@@ -3280,11 +3412,13 @@ static void back_work(void *pv)
 					if ( (tp.f=fopen(tempname,WRITEBIN)) == NULL )
 					{
 						log_out(gwp,"Cannot open temp file" EOL);
+						temp_remove(tempname);
 						goto GETOUT;
 					}
 					SendMessage(gwp->hpb,PBM_SETPOS,0,0);
 					iet = inet_fetch(search_page,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,NULL);
-					fclose(tp.f);
+					if (fclose(tp.f))
+						iet = INETERR_CANNOTREAD;
 					if (gwp->please_stop)
 					{
 						temp_remove(tempname);
@@ -3322,6 +3456,7 @@ static void back_work(void *pv)
 				break;
 			else if (!gwp->success)
 			{
+				log_out(gwp, "No verified download from the configured sources." EOL);
 				log_out(gwp, "NOT FOUND ");
 				log_out(gwp, target_name(target_type));
 				log_out(gwp, EOL);
@@ -3531,16 +3666,26 @@ int getwad_fetch_aux(const char *cmdline,const char *waddir,const char *ini_name
 	g_server_search = server_search;
 	getwad_version = ver;
 
+	if (waddir && strlen(waddir) >= MAX_PATH)
+		return -1;
 	if (!read_params(waddir,FALSE))
 		return -1;
 	if (!cmdline || *cmdline=='\0')
 		return 0;
+	if (!temp_begin())
+	{
+		fprintf(stderr,"getwad: cannot set up download staging in %s\n",wad_dir);
+		return -1;
+	}
 	strcpymax(buf,cmdline,sizeof(buf));
 	inet_init();
 	memset(&gwp,0,sizeof(gwp));
 	gwp.pargs = buf;
 	back_work(&gwp);
 	inet_done();
+	temp_cleanup_all();
+	close(g_temp_lock);
+	g_temp_lock = -1;
 	return gwp.success;
 }
 

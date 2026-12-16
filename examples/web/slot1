@@ -1,0 +1,5 @@
+# Copy to $INSTALL_DIR/web-cfg/slots/slot1 to define a web slot.
+# <name> is the directory and the session. Letters, digits, dot, underscore, dash.
+name = slot1
+port = 11666
+hostname = "Zserv-Hosting slot 1"

@@ -1,0 +1,23 @@
+# Regression tests
+
+Run the checkout inside the existing `zserv-deb13` sandbox, with the repository mounted at `/src`. Keep the build directory, test state and downloads in the container. See [AGENTS.md](../AGENTS.md) for sandbox and dependency rules.
+
+```bash
+docker exec zserv-deb13 bash -c '
+  set -e
+  build=$(mktemp -d)
+  trap '\''rm -rf -- "$build"'\'' EXIT
+  for script in /src/src/*.sh /src/scripts/*.sh /src/tests/*.sh; do bash -n "$script"; done
+  make -C "$build" -f /src/src/getwad/Makefile
+  python3 /src/tests/wad_download_test.py "$build/getwad"
+  PYTHONDONTWRITEBYTECODE=1 python3 /src/tests/zserv_web_test.py
+  mkdir "$build/static"
+  make -C "$build/static" -f /src/src/getwad/Makefile static
+  python3 /src/tests/release_layout_test.py "$build/static/getwad"
+  bash /src/tests/install_modes_test.sh "$build/static/getwad"
+'
+```
+
+The download checks use a local HTTP server and take a little over a minute because they exercise the production inactivity timeout. The web checks use temporary configurations and isolated session names. The release checks verify the archive, static binary, stable asset names, checksums and packaging exclusions.
+
+The installer check needs root in the sandbox. It creates and removes a disposable user and crontab, serves the release assets over loopback, and downloads the current ZDaemon server binary once. The archive and pipe cases use that freshly provisioned engine in separate installation trees. The checkout case skips IWAD downloads while the samples are disabled, then enables `coop`, verifies that the manager fetched FreeDoom 0.12.1 using its shipped settings, and checks that ZDaemon loads MAP01. It exercises both marker commands for one server and `--all`.

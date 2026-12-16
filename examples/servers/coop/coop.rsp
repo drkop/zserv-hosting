@@ -1,0 +1,4 @@
+-cfg coop.cfg
+-iwad freedoom2.wad
+-port 10667
+-log

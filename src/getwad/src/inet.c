@@ -877,6 +877,15 @@ static inet_error_type http_fetch(char *orig_url, int include_headers,
 	return rc;
 }
 
+/* Bound both connection setup and inactivity, including before the first
+   byte. There is no overall deadline for a transfer that keeps receiving. */
+#define STALL_SECS 30
+
+struct stall_state {
+	curl_off_t bytes;
+	time_t     moved;
+};
+
 typedef struct
 {
 	void                  *inet_cookie;
@@ -884,45 +893,26 @@ typedef struct
 	inet_statusprocptr    stf;
 	char                  *url;
 	inet_url_type         ut;
+	struct stall_state    stall;
+	int                   timed_out;
 } inet_to_curl_bridge;
 
-/* How long a transfer may sit without a new byte before it is treated as
-   stuck. A slow transfer that keeps receiving is left alone, however long
-   it takes. There is no overall time limit. The window starts at the first
-   byte: a connect that has not delivered anything yet is not a stall. */
-#define STALL_SECS 30
-
-struct stall_state {
-	curl_off_t bytes;
-	time_t     moved;
-	int        seen_data;
-};
-
-static struct stall_state g_stall;
-
-static void stall_reset(void)
+static void stall_reset(struct stall_state *s)
 {
-	g_stall.bytes = 0;
-	g_stall.moved = 0;
-	g_stall.seen_data = 0;
+	s->bytes = 0;
+	s->moved = time(NULL);
 }
 
-/* 1 when bytes have arrived and then nothing new for STALL_SECS. The byte
-   count moving, even by one, starts the window over. A count that is still
-   zero has not started the window. */
-static int stall_check(curl_off_t now_bytes)
+static int stall_check(struct stall_state *s, curl_off_t now_bytes)
 {
 	time_t now = time(NULL);
-	if (now_bytes > 0 && now_bytes != g_stall.bytes)
+	if (now_bytes > s->bytes)
 	{
-		g_stall.bytes = now_bytes;
-		g_stall.moved = now;
-		g_stall.seen_data = 1;
+		s->bytes = now_bytes;
+		s->moved = now;
 		return 0;
 	}
-	if (!g_stall.seen_data)
-		return 0;
-	return (now - g_stall.moved) >= STALL_SECS;
+	return (now - s->moved) >= STALL_SECS;
 }
 
 static int curl_status_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
@@ -935,8 +925,11 @@ static int curl_status_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, c
 	(void) ulnow;
 	/* 0 = continue. Non-zero stops the transfer. A stall stops it here,
 	   before the status line, so a stuck mirror is not reported as progress. */
-	if (stall_check(dlnow))
+	if (stall_check(&p->stall, dlnow))
+	{
+		p->timed_out = 1;
 		return 1;
+	}
 	return (p->stf(p->inet_cookie, st, p->ut, 0, p->url, udlnow, udltotal) == 0);
 }
 
@@ -1001,7 +994,8 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	{
 		*p++ = '\0';
 		portnum = atoi(p);
-		if (portnum==0) (IS_HTTPS_URL(orig_url)) ? 443 : (IS_FTP_URL(orig_url)) ? 21 : 80;
+		if (portnum==0)
+			portnum = (IS_HTTPS_URL(orig_url)) ? 443 : (IS_FTP_URL(orig_url)) ? 21 : 80;
 	}
 
 	if (*host=='\0')
@@ -1036,6 +1030,7 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	}
 	if (!hlist) curl_easy_setopt(hcurl, CURLOPT_HTTPHEADER, hlist);
 	curl_easy_setopt(hcurl, CURLOPT_PORT, portnum);
+	curl_easy_setopt(hcurl, CURLOPT_CONNECTTIMEOUT, (long)STALL_SECS);
 	curl_easy_setopt(hcurl, CURLOPT_NOPROGRESS, 0L);
 	curl_easy_setopt(hcurl, CURLOPT_VERBOSE, 0L);
 	curl_easy_setopt(hcurl, CURLOPT_XFERINFODATA, &bridge);
@@ -1051,7 +1046,8 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	   byte count has not moved. timeout_seconds stays in the signature
 	   for the callers; it is not a deadline. */
 	(void) timeout_seconds;
-	stall_reset();
+	bridge.timed_out = 0;
+	stall_reset(&bridge.stall);
 
 
 	if (*pdoc=='\0')
@@ -1077,6 +1073,10 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 	if (res == CURLE_OK)
 	{
 		res = curl_easy_getinfo(hcurl, CURLINFO_RESPONSE_CODE, &resp_code);
+		/* A full HTTP download must not be an unsolicited partial response. */
+		if (res == CURLE_OK && (ut == INETURLTYPE_HTTP || ut == INETURLTYPE_HTTPS) &&
+		    (resp_code == 206 || resp_code >= 400))
+			rc = INETERR_BADRESPONSE;
 		if((res == CURLE_OK) && ((resp_code / 100) == 3))
 		{
 			res = curl_easy_getinfo(hcurl, CURLINFO_REDIRECT_URL, &loc);
@@ -1148,7 +1148,8 @@ static inet_error_type curl_net_fetch(char *orig_url, inet_transferprocptr trans
 		case CURLE_WEIRD_SERVER_REPLY:    return INETERR_BADRESPONSE;
 		case CURLE_READ_ERROR:            return INETERR_CANNOTREAD;
 		case CURLE_SSL_CONNECT_ERROR:     return INETERR_NOCONNECT;
-		case CURLE_ABORTED_BY_CALLBACK:   return INETERR_CANCELED;
+		case CURLE_ABORTED_BY_CALLBACK:   return bridge.timed_out ? INETERR_TIMEOUT : INETERR_CANCELED;
+		case CURLE_OPERATION_TIMEDOUT:    return INETERR_TIMEOUT;
 		case CURLE_RECV_ERROR:            return INETERR_CANNOTREAD;
 		case CURLE_PARTIAL_FILE:          return INETERR_SHORTFILE;
 		default :                         return INETERR_CANNOTREAD;
@@ -1161,8 +1162,7 @@ struct range_sink {
 	FILE *f;
 	size_t got;
 	size_t cap;
-	curl_off_t seen;
-	time_t moved;
+	struct stall_state stall;
 	long code;
 };
 
@@ -1175,17 +1175,7 @@ static int range_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 	(void) dltotal;
 	(void) ultotal;
 	(void) ulnow;
-	/* Same rule as a full download. The window starts at the first byte, so
-	   a range that is still connecting is not stopped here. */
-	if (dlnow > 0 && dlnow != s->seen)
-	{
-		s->seen = dlnow;
-		s->moved = time(NULL);
-		return 0;
-	}
-	if (s->seen <= 0)
-		return 0;
-	return (time(NULL) - s->moved) >= STALL_SECS;
+	return stall_check(&s->stall, dlnow);
 }
 
 /* The status line arrives before the body. A probe only wants 206. Anything
@@ -1221,8 +1211,6 @@ static size_t range_write(char *ptr, size_t size, size_t nmemb, void *cookie)
 	if (fwrite(ptr, 1, n, s->f) != n)
 		return 0;
 	s->got += n;
-	s->seen = (curl_off_t)s->got;
-	s->moved = time(NULL);
 	return n;
 }
 
@@ -1253,8 +1241,7 @@ int curl_fetch_range(const char *url, const char *range,
 	}
 	sink.f = f;
 	sink.got = 0;
-	sink.seen = 0;
-	sink.moved = 0;
+	stall_reset(&sink.stall);
 	sink.code = 0;
 	/* The caller asks for the tail or the directory, a few dozen kilobytes.
 	   A server that ignores Range and sends the whole archive is stopped here
@@ -1262,6 +1249,7 @@ int curl_fetch_range(const char *url, const char *range,
 	   A quiet connection is stopped by the progress callback, not by a clock. */
 	sink.cap = 2000000;
 	curl_easy_setopt(h, CURLOPT_URL, url);
+	curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, (long)STALL_SECS);
 	curl_easy_setopt(h, CURLOPT_RANGE, range);
 	curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, range_header);
 	curl_easy_setopt(h, CURLOPT_HEADERDATA, &sink);
@@ -1275,7 +1263,8 @@ int curl_fetch_range(const char *url, const char *range,
 	curl_easy_setopt(h, CURLOPT_XFERINFODATA, &sink);
 	curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, range_progress);
 	res = curl_easy_perform(h);
-	fclose(f);
+	if (fclose(f) != 0 && res == CURLE_OK)
+		res = CURLE_WRITE_ERROR;
 	if (res == CURLE_OK)
 		curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
 	curl_easy_cleanup(h);

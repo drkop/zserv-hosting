@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.22"
+MANAGER_VERSION="1.1.30"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -15,7 +15,7 @@ MANAGER_VERSION="1.1.22"
 # and is released under the MIT license in LICENSE.
 #
 # Wad lookup uses GetWAD 2.9, Copyright (C) 2003-2023 Hippocrates Sendoukas,
-# which keeps its own license (getwad/COPYING).
+# which keeps its own license (src/getwad/COPYING).
 #
 # Each server lives in its own directory under $INSTALL_DIR/cfg/<name>/.
 # ZDaemon cannot run two instances from the same directory.
@@ -23,6 +23,58 @@ MANAGER_VERSION="1.1.22"
 set -euo pipefail
 
 umask 077
+
+# ---------------------------------------------------------------------------
+# Configuration. Environment variables override the defaults below.
+# ---------------------------------------------------------------------------
+
+# Installation paths.
+INSTALL_DIR="${INSTALL_DIR:-${HOME}/zserv-hosting}"
+USERBIN="${USERBIN:-${HOME}/bin}"
+BINDIR="${BINDIR:-${INSTALL_DIR}/bin}"
+CFGDIR="${CFGDIR:-${INSTALL_DIR}/cfg}"
+WADDIR="${WADDIR:-${INSTALL_DIR}/wads}"
+LOGDIR="${LOGDIR:-${INSTALL_DIR}/logs}"
+RUNDIR="${RUNDIR:-${INSTALL_DIR}/run}"
+ZSERV_BIN="${ZSERV_BIN:-${BINDIR}/zserv}"
+GETWAD_BIN="${GETWAD_BIN:-${BINDIR}/getwad}"
+
+# Web slots and HTTP listener. Set WEB=1 to start the page with the daemon.
+# Use a literal bind address. Non-loopback binds require trusted peer IPs or
+# CIDRs in WEB_ALLOWED_NETWORKS. Separate multiple entries with commas.
+WEB="${WEB:-0}"
+WEB_BIND="${WEB_BIND:-127.0.0.1}"
+WEB_PORT="${WEB_PORT:-8092}"
+WEB_ALLOWED_NETWORKS="${WEB_ALLOWED_NETWORKS:-}"
+WEB_ALLOWED_HOSTS="${WEB_ALLOWED_HOSTS:-}"
+WEB_TIMEOUT="${WEB_TIMEOUT:-15}"
+WEB_MAX_CLIENTS="${WEB_MAX_CLIENTS:-64}"
+WEB_CAPTCHA_TTL="${WEB_CAPTCHA_TTL:-300}"
+WEB_CFG="${WEB_CFG:-${INSTALL_DIR}/web-cfg}"
+WEBDIR="${WEBDIR:-${INSTALL_DIR}/run/web}"
+
+# Server supervision. An empty SESSION_TYPE selects tmux or screen.
+SESSION_TYPE="${SESSION_TYPE:-}"
+MAXCRASH="${MAXCRASH:-10}"
+RESTART_DELAY="${RESTART_DELAY:-10}"
+DAEMON_INTERVAL="${DAEMON_INTERVAL:-5}"
+CONFIG_SETTLE="${CONFIG_SETTLE:-3}"
+DAEMON_REPLY_TIMEOUT="${DAEMON_REPLY_TIMEOUT:-60}"
+LOG_DEBUG="${LOG_DEBUG:-0}"
+
+# Update sources and WAD downloads.
+ZSERV_DOWNLOADS_URL="${ZSERV_DOWNLOADS_URL:-https://www.zdaemon.org/?CMD=downloads}"
+GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
+GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
+LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
+GETWAD_DOWNLOAD_BASE="${GETWAD_DOWNLOAD_BASE:-https://github.com/${GETWAD_REPO}/releases/download}"
+FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.12.1}"
+FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
+BLASPHEMER_VERSION="${BLASPHEMER_VERSION:-0.1.8}"
+BLASPHEMER_URL="${BLASPHEMER_URL:-https://github.com/Blasphemer/blasphemer/releases/download/v${BLASPHEMER_VERSION}/blasphem-${BLASPHEMER_VERSION}.zip}"
+
+MANAGER_NAME="zserv_manager.sh"
+INSTALLER_NAME="zserv_manager_install.sh"
 
 # Directories and half-written files a download must not leave behind.
 # The in-memory list is what this process removes on EXIT. The same paths are
@@ -162,11 +214,8 @@ cleanup_run() {
     CLEANUP_FILES=()
 }
 
-# What a killed daemon could not remove itself. The paths it wrote to
-# run/cleanup before the signal, plus a half-written wad in this tree.
-# Called only after that daemon's process group is gone, so a live curl is
-# not still writing into the directory. Nothing outside the recorded paths
-# and this WADDIR is touched.
+# What a killed daemon could not remove itself from run/cleanup.
+# Called only after that daemon's process group is gone.
 cleanup_abandoned() {
     local file line
     if [[ -n "${RUNDIR:-}" ]]; then
@@ -178,10 +227,7 @@ cleanup_abandoned() {
             rm -f -- "$file"
         fi
     fi
-    if [[ -d "${WADDIR:-}" ]]; then
-        find "$WADDIR" -maxdepth 1 -type f -name '*.partial' -delete 2>/dev/null || true
-        find "$WADDIR" -maxdepth 1 -type f -name '.*.replaced.*' -delete 2>/dev/null || true
-    fi
+    clean_wad_downloads || true
 }
 
 on_exit_cleanup() {
@@ -193,7 +239,8 @@ on_signal_cleanup() {
     trap '' EXIT INT TERM
     cleanup_run
     # The normal path removes these after the loop. A signal never gets there.
-    if [[ -n "${RUNDIR:-}" ]]; then
+    if [[ "${DAEMON_LEADER:-}" == 1 && -f "${RUNDIR}/manager.pid" ]] &&
+        [[ "$(<"${RUNDIR}/manager.pid")" == "$BASHPID" ]]; then
         rm -f -- "${RUNDIR}/manager.sock" "${RUNDIR}/manager.pid" \
             "${RUNDIR}/daemon.to" "${RUNDIR}/daemon.from" \
             "${RUNDIR}/daemon.lock" "${RUNDIR}/activity" 2>/dev/null || true
@@ -203,56 +250,6 @@ on_signal_cleanup() {
 
 trap on_exit_cleanup EXIT
 trap on_signal_cleanup INT TERM
-
-# ---------------------------------------------------------------------------
-# Paths and defaults. Override any of these in the environment.
-# ---------------------------------------------------------------------------
-
-INSTALL_DIR="${INSTALL_DIR:-${HOME}/zserv-hosting}"
-BINDIR="${BINDIR:-${INSTALL_DIR}/bin}"
-CFGDIR="${CFGDIR:-${INSTALL_DIR}/cfg}"
-WADDIR="${WADDIR:-${INSTALL_DIR}/wads}"
-LOGDIR="${LOGDIR:-${INSTALL_DIR}/logs}"
-RUNDIR="${RUNDIR:-${INSTALL_DIR}/run}"
-ZSERV_BIN="${ZSERV_BIN:-${BINDIR}/zserv}"
-GETWAD_BIN="${GETWAD_BIN:-${BINDIR}/getwad}"
-MAXCRASH="${MAXCRASH:-10}"
-RESTART_DELAY="${RESTART_DELAY:-10}"
-# How often the daemon compares sessions with the config tree.
-DAEMON_INTERVAL="${DAEMON_INTERVAL:-5}"
-# A config edit is applied after it has been quiet this long, so a
-# half-written cfg is not what zserv starts on.
-CONFIG_SETTLE="${CONFIG_SETTLE:-3}"
-# 1 also records checks that changed nothing (already current, already
-# running). Cron and the daemon stay quiet unless this is set.
-LOG_DEBUG="${LOG_DEBUG:-0}"
-USERBIN="${USERBIN:-${HOME}/bin}"
-MANAGER_NAME="zserv_manager.sh"
-INSTALLER_NAME="zserv_manager_install.sh"
-ZSERV_DOWNLOADS_URL="${ZSERV_DOWNLOADS_URL:-https://www.zdaemon.org/?CMD=downloads}"
-# GitHub repo that publishes the v* release. getwad is one file of that release,
-# built from getwad/ in this tree. It is not a separate GetWAD project release.
-GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
-GETWAD_API="${GETWAD_API:-https://api.github.com/repos/${GETWAD_REPO}/releases}"
-# releases/latest/download/<file> follows the release GitHub marks latest.
-# releases/download/latest/<file> is a 404: "latest" is a flag, not a tag.
-LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
-# Files of one real tag, not the "latest" alias. update-getwad fetches
-# getwad, getwad.ini and getwad.version from here after the API names the tag.
-GETWAD_DOWNLOAD_BASE="${GETWAD_DOWNLOAD_BASE:-https://github.com/${GETWAD_REPO}/releases/download}"
-# FreeDoom is the free stand-in for commercial id Software IWADs.
-FREEDOOM_VERSION="${FREEDOOM_VERSION:-0.12.1}"
-FREEDOOM_URL="${FREEDOOM_URL:-https://github.com/freedoom/freedoom/releases/download/v${FREEDOOM_VERSION}/freedoom-${FREEDOOM_VERSION}.zip}"
-# Blasphemer is the free Heretic IWAD. zserv only accepts it under its own name.
-BLASPHEMER_VERSION="${BLASPHEMER_VERSION:-0.1.8}"
-BLASPHEMER_URL="${BLASPHEMER_URL:-https://github.com/Blasphemer/blasphemer/releases/download/v${BLASPHEMER_VERSION}/blasphem-${BLASPHEMER_VERSION}.zip}"
-# Extensions a downloaded archive may contribute. zserv loads wad.
-# pk3 is a Skulltag package and is not in this list. Override with a
-# space-separated list, for example WAD_EXTENSIONS=".wad .deh".
-WAD_EXTENSIONS="${WAD_EXTENSIONS:-.wad}"
-
-# Populated by detect_session_type. An inherited empty value is "auto".
-SESSION_TYPE="${SESSION_TYPE:-}"
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -311,9 +308,8 @@ server_enabled() {
     [[ -f "${cfgdir}/${name}.cfg" && -f "${cfgdir}/${name}.rsp" ]]
 }
 
-# Operator intent. "stopped" means a stop command, and it survives a daemon
-# restart. "nostart" is the file the operator creates by hand. Either one
-# keeps the daemon from bringing the server back.
+# Operator intent. "stopped" records an explicit stop; "nostart" disables
+# the server. Either keeps the daemon from bringing the server back.
 server_wants_down() {
     local name="$1"
     local cfgdir="${CFGDIR}/${name}"
@@ -569,6 +565,8 @@ zserv_version_of() {
 
 write_launcher() {
     local name="$1"
+    local fetch_again='"$manager" getwads "$name" || true'
+    [[ "${2:-}" != web ]] || fetch_again=':'
     local cfgdir="${CFGDIR}/${name}"
     local launcher="${cfgdir}/launcher.sh"
     local rspfile="${cfgdir}/${name}.rsp"
@@ -601,7 +599,7 @@ ulimit -c 0
 # -iwad, -file and optional_wads are already in waddir. The manager
 # refused this session otherwise. getwads here only refreshes the summary.
 # Its own lines already carry the time. A quiet getwads adds nothing here.
-"\$manager" getwads "\$name" || true
+${fetch_again}
 
 # exec, not a child. The i386 zserv console attaches to the pty only when
 # zserv itself is the tmux/screen process. A shell that waits on it keeps the
@@ -673,6 +671,12 @@ run_server() {
     set_server_state "$name" "⏳ downloading wads"
     set_activity "Downloading wads for ${name}"
     ensure_wads_for "$name" || true
+    # A disable can arrive while a download is in progress.
+    if ! server_enabled "$name"; then
+        clear_server_state "$name"
+        set_activity ""
+        return 1
+    fi
     if ! required_wads_ready "$name"; then
         set_server_state "$name" "🔴 wads not found"
         set_activity ""
@@ -684,7 +688,7 @@ run_server() {
     require_server_port "$name"
 
     mkdir -p "${CFGDIR}/${name}/log"
-    launcher="$(write_launcher "$name")"
+    launcher="$(write_launcher "$name" "${2:-}")" || return 1
     set_server_state "$name" "🟢 started"
     daemon_log "started ${name}"
 
@@ -700,7 +704,7 @@ run_server() {
             (
                 exec 8>&- 9>&-
                 tmux new-session -d -s "$name" -- "$launcher"
-            )
+            ) || return 1
             tmux set-option -t "$name" remain-on-exit on
             ;;
         screen)
@@ -708,7 +712,7 @@ run_server() {
             (
                 exec 8>&- 9>&-
                 screen -dmS "$name" "$launcher"
-            )
+            ) || return 1
             screen -S "$name" -X zombie fe
             ;;
     esac
@@ -716,7 +720,7 @@ run_server() {
 
 # One server, or every directory when the selector is --all.
 # A directory may itself be named "all". The flag, not the directory, means
-# every server. An unknown name is an error; a disabled one is skipped.
+# every server. An unknown name is an error.
 resolve_server_selector() {
     local selector="${1:-}"
     local name found=0
@@ -740,6 +744,32 @@ resolve_server_selector() {
         return 1
     fi
     printf '%s\n' "$selector"
+}
+
+set_servers_enabled() {
+    local action="$1" selector="$2" list name marker failed=0
+    list="$(resolve_server_selector "$selector")" || return 1
+    [[ -n "$list" ]] || die "No server directories in ${CFGDIR}"
+    while IFS= read -r name; do
+        marker="${CFGDIR}/${name}/nostart"
+        if [[ "$action" == enable ]]; then
+            rm -f -- "$marker" || { failed=1; continue; }
+            info "Enabled ${name}"
+        else
+            # Do not truncate an existing marker or follow an unopened link.
+            if [[ ! -e "$marker" ]] && ! (set -o noclobber; : >"$marker") && [[ ! -e "$marker" ]]; then
+                failed=1
+                continue
+            fi
+            info "Disabled ${name}"
+        fi
+    done <<<"$list"
+    (( failed == 0 )) || return 1
+    # Apply changes on the daemon's normal passes, including changes made
+    # while it is fetching a WAD. Bring it up on enable for a fresh install.
+    if [[ "$action" == enable ]] && ! daemon_pid_alive; then
+        daemon_start
+    fi
 }
 
 start_missing_servers() {
@@ -841,12 +871,12 @@ status_servers() {
             # The recorded note can be from the pass that fetched the wads.
             # A live session is the fact status should print.
             status="🟢 running (${SESSION_TYPE})"
-        elif [[ -n "$note" ]]; then
-            status="$note"
         elif [[ -e "${CFGDIR}/${name}/nostart" ]]; then
             status="⚪ disabled (nostart)"
         elif [[ -e "${CFGDIR}/${name}/stopped" ]]; then
             status="⚪ stopped"
+        elif [[ -n "$note" ]]; then
+            status="$note"
         elif ! server_enabled "$name"; then
             status="🟡 incomplete (need ${name}.cfg and ${name}.rsp)"
         elif session_exists "$name"; then
@@ -1005,7 +1035,6 @@ daemon_pid_alive() {
 # One request, one reply line: "<exitcode>|<text>". Timeout rather than hang
 # when the socket is stale or the daemon is wedged. The daemon answers before
 # it downloads wads, so this covers a busy daemon, not a getwad run.
-DAEMON_REPLY_TIMEOUT="${DAEMON_REPLY_TIMEOUT:-60}"
 daemon_request() {
     local line reply
     [[ -S "$DAEMON_SOCK" ]] || return 1
@@ -1115,6 +1144,7 @@ reconcile_one() {
             daemon_log "stopped ${name}"
         fi
         DAEMON_FP["$name"]="$fp"
+        clear_server_state "$name"
         clear_start_failure "$name"
         unset 'DAEMON_PENDING_FP[$name]'
         unset 'DAEMON_PENDING_SINCE[$name]'
@@ -1403,7 +1433,9 @@ daemon_main() {
         exec setsid "$0" daemon run
     fi
     printf '%s\n' "$BASHPID" >"$DAEMON_PID"
+    clean_wad_downloads || true
     daemon_log "daemon pid ${BASHPID} listening (${SESSION_TYPE})"
+    web_page_start
     # The first reconcile waits for the socket. Doing it here downloads every
     # missing wad before a client can connect, and daemon start looks dead.
 
@@ -1574,6 +1606,7 @@ daemon_stop() {
     local i pid="" pgid=""
     if ! daemon_group_alive && ! daemon_is_running; then
         rm -f -- "$DAEMON_SOCK" "$DAEMON_PID"
+        clean_wad_downloads || true
         info "ℹ️  Daemon is not running"
         return 0
     fi
@@ -1836,13 +1869,13 @@ wads_required_by() {
                 token="${token%\"}"
                 token="${token#\"}"
                 if [[ "$prev" == "-iwad" || "$prev" == "-file" ]]; then
-                    raw+=("$(basename "$token")")
+                    raw+=("$(basename -- "$token")")
                     # -file takes every following name. -iwad takes one.
                     [[ "$prev" == "-iwad" ]] && prev=""
                     continue
                 fi
                 if [[ "$token" == -file* && "$token" != "-file" ]]; then
-                    raw+=("$(basename "${token#-file}")")
+                    raw+=("$(basename -- "${token#-file}")")
                     # The name was attached to the flag. Do not also take the
                     # next word: that is a second wad, or the same one again
                     # when the line is "-file name".
@@ -1850,7 +1883,7 @@ wads_required_by() {
                     continue
                 fi
                 if [[ "$token" == -iwad* && "$token" != "-iwad" ]]; then
-                    raw+=("$(basename "${token#-iwad}")")
+                    raw+=("$(basename -- "${token#-iwad}")")
                     prev=""
                     continue
                 fi
@@ -1859,7 +1892,7 @@ wads_required_by() {
                     -*) prev="" ;;
                     *)
                         if [[ "$prev" == "-file" ]]; then
-                            raw+=("$(basename "$token")")
+                            raw+=("$(basename -- "$token")")
                         else
                             prev=""
                         fi
@@ -1900,7 +1933,7 @@ wads_optional_by() {
         for token in $opt; do
             token="${token%\"}"
             token="${token#\"}"
-            [[ -n "$token" ]] && raw+=("$(basename "$token")")
+            [[ -n "$token" ]] && raw+=("$(basename -- "$token")")
         done
     done <"$cfg"
 
@@ -1915,15 +1948,116 @@ wads_optional_by() {
     done
 }
 
-# A regular file or a symlink with a target. An empty leftover is not "present":
-# it is removed so the download can replace it.
+# 1 is a bad WAD; 2 is an I/O failure and must not trigger deletion. Empty
+# marker lumps may have meaningless offsets, but data lumps must fit on disk.
+wad_structure() {
+    python3 - "$1" <<'PY'
+import os, struct, sys
+
+def valid(f):
+    size = os.fstat(f.fileno()).st_size
+    header = f.read(12)
+    if len(header) != 12:
+        return False
+    magic, count, directory = struct.unpack('<4sII', header)
+    if magic not in (b'IWAD', b'PWAD') or not 12 <= directory <= size:
+        return False
+    if count > (size - directory) // 16:
+        return False
+    f.seek(directory)
+    for _ in range(count):
+        entry = f.read(16)
+        if len(entry) != 16:
+            return False
+        offset, length = struct.unpack_from('<II', entry)
+        if length and (offset < 12 or offset + length > size):
+            return False
+    return True
+
+try:
+    with open(sys.argv[1], 'rb') as f:
+        sys.exit(0 if valid(f) else 1)
+except OSError:
+    sys.exit(2)
+PY
+}
+
+wad_file_ready() {
+    local path="$1" name="$2"
+    case "$name" in ''|.|..|*/*) return 2 ;; esac
+    [[ -f "$path" && -s "$path" ]] || return 1
+    case "${name,,}" in
+        *.wad) wad_structure "$path" ;;
+        *) return 0 ;;
+    esac
+}
+
 wad_present() {
-    local path="${WADDIR}/$1"
+    wad_file_ready "${WADDIR}/$1" "$1"
+}
+
+# Only remove known-bad entries for the names this server actually requests.
+discard_bad_wad() {
+    local wad="$1" path="${WADDIR}/$1" rc=0
+    case "$wad" in ''|.|..|*/*) return 0 ;; esac
     if [[ -L "$path" && ! -e "$path" ]]; then
-        rm -f -- "$path"
+        rc=1
+    elif [[ -f "$path" ]]; then
+        wad_file_ready "$path" "$wad" || rc=$?
+    fi
+    (( rc == 1 )) || return 0
+    if rm -f -- "$path"; then
+        rm -f -- "${WADDIR}/.${wad}.version"
+        info "  discarded incomplete or invalid ${wad}"
+    fi
+}
+
+# Manager transactions and standalone GetWAD share a lock per destination.
+# Child transfers inherit the manager's lock, so a
+# surviving curl or getwad cannot have its staging files removed underneath it.
+clean_wad_downloads() (
+    [[ -d "$WADDIR" ]] || return 0
+    local wad_fd
+    exec {wad_fd}>>"${WADDIR}/.zserv-wad.lock" || return 1
+    flock -n "$wad_fd" || return 0
+    remove_wad_stage
+)
+
+remove_wad_stage() {
+    rm -rf -- "${WADDIR}/.zserv-wad-download" || return 1
+    # Older managers extracted directly under WADDIR with these suffixes.
+    find "$WADDIR" -maxdepth 1 -type f -name '*.wad.partial' -delete || return 1
+    # Standalone GetWAD uses this sibling directory and the same lock.
+    local getwad_stage="${WADDIR}/.getwad-download"
+    if [[ -d "$getwad_stage" && ! -L "$getwad_stage" ]]; then
+        find "$getwad_stage" -maxdepth 1 -type f -name 'gw??????' -delete || return 1
+        rmdir -- "$getwad_stage" 2>/dev/null || true
+    fi
+}
+
+ensure_wads_for() (
+    local name="$1" wad_fd
+    local WAD_STAGE="${WADDIR}/.zserv-wad-download"
+    mkdir -p -- "$WADDIR" || return 1
+    exec {wad_fd}>>"${WADDIR}/.zserv-wad.lock" || return 1
+    flock "$wad_fd" || return 1
+    # Arm cleanup before creating anything; a later writer recovers after KILL.
+    trap 'rm -rf -- "$WAD_STAGE"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    remove_wad_stage || return 1
+    mkdir -m 700 -- "$WAD_STAGE" || return 1
+    fetch_server_wads "$name"
+)
+
+extract_wad() {
+    local archive="$1" member="$2" name="$3" dest="${WADDIR}/$3"
+    local part="${WAD_STAGE}/$3.partial"
+    if ! unzip -p "$archive" "$member" >"$part" || ! wad_file_ready "$part" "$name"; then
+        rm -f -- "$part"
         return 1
     fi
-    [[ -e "$path" && -s "$path" ]]
+    replace_live_wad "$dest" "$part"
 }
 
 # Names the operator has to copy by hand. Filled while a server's wads are
@@ -2001,8 +2135,13 @@ link_commercial_name() {
         debug "  ${asked} is a real file, left in place"
         return 0
     fi
-    ln -- "$src" "$path" || return 1
+    publish_wad_alias "$src" "$path" || return 1
     info "  ${asked} is ${standin} (replace ${asked} with the real wad when you have it)"
+}
+
+publish_wad_alias() {
+    local src="$1" dest="$2" part="${WAD_STAGE}/alias"
+    rm -f -- "$part" && ln -- "$src" "$part" && mv -fT -- "$part" "$dest"
 }
 
 # Version last written for a managed wad. Empty when the file was placed by
@@ -2014,43 +2153,37 @@ recorded_wad_version() {
 }
 
 note_wad_version() {
-    printf '%s\n' "$2" >"${WADDIR}/.$1.version"
+    local stamp="${WAD_STAGE}/$1.version"
+    printf '%s\n' "$2" >"$stamp" && mv -fT -- "$stamp" "${WADDIR}/.$1.version"
+}
+
+wad_version_current() {
+    local name="$1" have
+    have="$(recorded_wad_version "$name" || true)"
+    [[ -n "$have" ]] || return 0
+    if is_freedoom_name "$name"; then
+        [[ "$have" == "$FREEDOOM_VERSION" ]]
+    elif [[ "$name" == blasphem.wad ]]; then
+        [[ "$have" == "$BLASPHEMER_VERSION" ]]
+    else
+        return 0
+    fi
 }
 
 # Put the new bytes in place of a wad a running zserv may have mapped.
-# The open file keeps the old inode. The name then points at the new one, so
-# the next start of that server loads it. A plain mv is what ETXTBSY rejects.
+# Rename the verified file onto its final name without first removing it.
+# Keep the old bytes for readers with open handles and refresh Doom aliases.
 replace_live_wad() {
-    local dest="$1" partial="$2" dir name old=""
-    if [[ -e "$dest" && ! -L "$dest" ]]; then
-        # A spare name keeps the inode a running server already has open.
-        # Every published name of that inode (doom.wad hard-linked to freedoom)
-        # is dropped too, or it would keep serving the old bytes after this swap.
-        # The spare name is new each time. Reusing freedoom1.wad.replaced would
-        # unlink a file the previous server may still have mapped, which is the
-        # ETXTBSY case this function exists to avoid. It is removed only after
-        # the new file owns dest, so a failed mv still leaves the old bytes.
-        dir="$(dirname "$dest")"
-        old="$(mktemp "${dir}/.$(basename "$dest").replaced.XXXXXX")" || return 1
-        ln -f -- "$dest" "$old" || { rm -f -- "$old"; return 1; }
-        for name in "$dir"/*; do
-            [[ -f "$name" && ! -L "$name" ]] || continue
-            [[ "$name" == "$old" ]] && continue
-            [[ "$(stat -c %d:%i "$name")" == "$(stat -c %d:%i "$old")" ]] || continue
-            rm -f -- "$name" || return 1
-        done
-    elif [[ -L "$dest" || -e "$dest" ]]; then
-        rm -f -- "$dest" || return 1
-    fi
-    if [[ -e "$dest" || -L "$dest" ]]; then
-        rm -f -- "$partial"
-        return 1
-    fi
-    mv -f -- "$partial" "$dest" || return 1
-    # Best effort. A server that still has this inode mapped keeps it either way.
-    if [[ -n "$old" ]]; then
-        rm -f -- "$old" || true
-    fi
+    local dest="$1" partial="$2" alias name
+    local -a aliases=()
+    for alias in doom.wad doom1.wad doom2.wad; do
+        name="${WADDIR}/${alias}"
+        [[ "$name" != "$dest" ]] && same_inode "$name" "$dest" && aliases+=("$name")
+    done
+    mv -fT -- "$partial" "$dest" || return 1
+    for name in "${aliases[@]}"; do
+        publish_wad_alias "$dest" "$name" || return 1
+    done
 }
 
 # One FreeDoom zip for every missing member. A member that appeared while the
@@ -2059,7 +2192,7 @@ replace_live_wad() {
 fetch_freedoom_members() {
     local -a wanted=("$@")
     local -a still=()
-    local tmp zip member have=""
+    local zip="${WAD_STAGE}/freedoom.zip" member have=""
     local rc=0
     for member in "${wanted[@]}"; do
         have="$(recorded_wad_version "$member" || true)"
@@ -2076,12 +2209,10 @@ fetch_freedoom_members() {
     need_cmd curl || return 1
     need_cmd unzip || return 1
     mkdir -p "$WADDIR"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/freedoom.XXXXXX")"
-    cleanup_register_dir "$tmp"
-    zip="${tmp}/freedoom.zip"
     set_activity "Downloading $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
     info "⬇️  $(printf '%s, ' "${still[@]}" | sed 's/, $//') (FreeDoom ${FREEDOOM_VERSION})"
     if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$zip" "$FREEDOOM_URL"; then
+        rm -f -- "$zip"
         info "❌ FreeDoom download failed"
         for member in "${still[@]}"; do
             manual_add "$member" "FreeDoom download failed"
@@ -2094,45 +2225,25 @@ fetch_freedoom_members() {
             debug "  ${member} already in ${WADDIR}"
             continue
         fi
-        cleanup_register_file "${WADDIR}/${member}.partial"
-        if ! unzip -p "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" >"${WADDIR}/${member}.partial"; then
-            rm -f -- "${WADDIR}/${member}.partial"
-            cleanup_forget_file "${WADDIR}/${member}.partial"
-            info "❌ FreeDoom archive has no ${member}"
-            manual_add "$member" "not in the FreeDoom archive"
+        if ! extract_wad "$zip" "freedoom-${FREEDOOM_VERSION}/${member}" "$member"; then
+            info "❌ Could not extract and install a valid ${member} from FreeDoom"
+            manual_add "$member" "FreeDoom member missing, invalid or not writable"
             rc=1
             continue
         fi
-        if [[ ! -s "${WADDIR}/${member}.partial" ]]; then
-            rm -f -- "${WADDIR}/${member}.partial"
-            cleanup_forget_file "${WADDIR}/${member}.partial"
-            info "❌ FreeDoom archive has no ${member}"
-            manual_add "$member" "not in the FreeDoom archive"
-            rc=1
-            continue
-        fi
-        if ! replace_live_wad "${WADDIR}/${member}" "${WADDIR}/${member}.partial"; then
-            cleanup_forget_file "${WADDIR}/${member}.partial"
-            info "❌ ${member} is in use and could not be replaced"
-            manual_add "$member" "could not replace the running file with FreeDoom ${FREEDOOM_VERSION}"
-            rc=1
-            continue
-        fi
-        cleanup_forget_file "${WADDIR}/${member}.partial"
-        note_wad_version "$member" "$FREEDOOM_VERSION"
+        note_wad_version "$member" "$FREEDOOM_VERSION" || rc=1
         if [[ -n "$have" ]]; then
             info "  ${member} replaced ${have} → ${FREEDOOM_VERSION}"
         else
             info "  installed ${member} (FreeDoom ${FREEDOOM_VERSION})"
         fi
     done
-    cleanup_forget_dir "$tmp"
-    rm -rf -- "$tmp"
+    rm -f -- "$zip"
     return "$rc"
 }
 
 fetch_blasphemer() {
-    local tmp zip have=""
+    local zip="${WAD_STAGE}/blasphem.zip" have=""
     have="$(recorded_wad_version "blasphem.wad" || true)"
     if wad_present "blasphem.wad" && [[ -z "$have" ]]; then
         debug "  blasphem.wad already in ${WADDIR}"
@@ -2145,39 +2256,27 @@ fetch_blasphemer() {
     need_cmd curl || return 1
     need_cmd unzip || return 1
     mkdir -p "$WADDIR"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/blasphemer.XXXXXX")"
-    cleanup_register_dir "$tmp"
-    zip="${tmp}/blasphem.zip"
     set_activity "Downloading blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     info "⬇️  blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$zip" "$BLASPHEMER_URL"; then
-        rm -f -- "${WADDIR}/blasphem.wad.partial"
-        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
+        rm -f -- "$zip"
         info "❌ Blasphemer download failed"
+        manual_add blasphem.wad "Blasphemer download failed"
         return 1
     fi
-    cleanup_register_file "${WADDIR}/blasphem.wad.partial"
-    if ! unzip -p "$zip" "blasphem.wad" >"${WADDIR}/blasphem.wad.partial" \
-        || [[ ! -s "${WADDIR}/blasphem.wad.partial" ]]; then
-        rm -f -- "${WADDIR}/blasphem.wad.partial"
-        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
-        info "❌ Blasphemer archive has no blasphem.wad"
+    if ! extract_wad "$zip" blasphem.wad blasphem.wad; then
+        rm -f -- "$zip"
+        info "❌ Could not extract and install a valid blasphem.wad"
+        manual_add blasphem.wad "Blasphemer member missing, invalid or not writable"
         return 1
     fi
-    if ! replace_live_wad "${WADDIR}/blasphem.wad" "${WADDIR}/blasphem.wad.partial"; then
-        cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
-        info "❌ blasphem.wad is in use and could not be replaced"
-        return 1
-    fi
-    cleanup_forget_file "${WADDIR}/blasphem.wad.partial"
-    note_wad_version "blasphem.wad" "$BLASPHEMER_VERSION"
+    rm -f -- "$zip"
+    note_wad_version "blasphem.wad" "$BLASPHEMER_VERSION" || return 1
     if [[ -n "$have" ]]; then
         info "  blasphem.wad replaced ${have} → ${BLASPHEMER_VERSION}"
     else
         info "  installed blasphem.wad (Blasphemer ${BLASPHEMER_VERSION})"
     fi
-    cleanup_forget_dir "$tmp"
-    rm -rf -- "$tmp"
 }
 
 # One getwad run for every name still missing. The program receives the whole
@@ -2185,7 +2284,7 @@ fetch_blasphemer() {
 # Names are not shortened or rewritten here.
 fetch_wads_with_getwad() {
     local -a want=("$@")
-    local wad log rc=0
+    local wad rc=0 stage="${WAD_STAGE}/getwad"
     if [[ ! -x "$GETWAD_BIN" ]]; then
         for wad in "${want[@]}"; do
             info "❌ getwad is not installed (${GETWAD_BIN})"
@@ -2193,6 +2292,7 @@ fetch_wads_with_getwad() {
         done
         return 1
     fi
+    mkdir -m 700 -- "$stage" || return 1
     set_activity "Downloading $(printf '%s, ' "${want[@]}" | sed 's/, $//')"
     for wad in "${want[@]}"; do
         info "⬇️  ${wad}"
@@ -2211,9 +2311,11 @@ fetch_wads_with_getwad() {
             shown="${shown:0:157}..."
         fi
         set_activity "$shown"
-    done < <("$GETWAD_BIN" -d "$WADDIR" "${want[@]}" 2>&1 || true)
+    done < <("$GETWAD_BIN" -d "$stage" "${want[@]}" 2>&1 || true)
     for wad in "${want[@]}"; do
         if wad_present "$wad"; then
+            continue
+        elif wad_file_ready "$stage/$wad" "$wad" && replace_live_wad "${WADDIR}/$wad" "$stage/$wad"; then
             info "  installed ${wad}"
         else
             info "❌ ${wad} was not found"
@@ -2226,7 +2328,7 @@ fetch_wads_with_getwad() {
 
 
 
-# True when every -iwad, -file and optional_wads name is a non-empty file
+# True when every -iwad, -file and optional_wads name is ready
 # in WADDIR. A client can join without an optional wad; this server cannot
 # start while a name it asked for is still missing.
 required_wads_ready() {
@@ -2239,9 +2341,10 @@ required_wads_ready() {
         [[ -n "$wad" ]] || continue
         wad_present "$wad" || return 1
     done < <(wads_optional_by "$name")
+    return 0
 }
 
-ensure_wads_for() {
+fetch_server_wads() {
     local name="$1"
     local wad why="" standin="" have=""
     local -a needed=() freedoom=() link_from=() link_to=()
@@ -2262,18 +2365,20 @@ ensure_wads_for() {
     debug "📦 Wads for ${name}"
     while IFS= read -r wad; do
         [[ -n "$wad" ]] || continue
+        case "$wad" in .|..|*/*) manual_add "$wad" "use a file name"; continue ;; esac
+        discard_bad_wad "$wad"
         why=""
         standin=""
         # A hard link shares the FreeDoom inode, so it is not "already the
         # user's wad". Only a different inode (or a name with no free stand-in)
         # is left untouched. A leftover symlink is replaced below.
         if standin="$(free_standin "$wad")"; then
-            if [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]] \
+            if wad_present "$wad" && [[ ! -L "${WADDIR}/${wad}" ]] \
                 && ! same_inode "${WADDIR}/${wad}" "${WADDIR}/${standin}"; then
                 debug "  ${wad} already in ${WADDIR}"
                 continue
             fi
-        elif [[ -e "${WADDIR}/${wad}" && ! -L "${WADDIR}/${wad}" ]]; then
+        elif wad_present "$wad" && wad_version_current "$wad"; then
             debug "  ${wad} already in ${WADDIR}"
             continue
         fi
@@ -2282,6 +2387,7 @@ ensure_wads_for() {
             # so the operator changes -iwad or supplies the real Heretic IWAD.
             manual_add "$wad" "set -iwad blasphem.wad, or replace ${wad} with the real Heretic IWAD"
             have="$(recorded_wad_version blasphem.wad || true)"
+            discard_bad_wad blasphem.wad
             if ! wad_present "blasphem.wad" || { [[ -n "$have" && "$have" != "$BLASPHEMER_VERSION" ]]; }; then
                 needed+=("blasphem.wad")
             else
@@ -2292,6 +2398,7 @@ ensure_wads_for() {
             link_from+=("$wad")
             link_to+=("$standin")
             wad="$standin"
+            discard_bad_wad "$wad"
             if wad_present "$wad" && { [[ -z "$(recorded_wad_version "$wad" || true)" ]] || [[ "$(recorded_wad_version "$wad" || true)" == "$FREEDOOM_VERSION" ]]; }; then
                 debug "  ${wad} already in ${WADDIR}"
                 continue
@@ -2321,6 +2428,12 @@ ensure_wads_for() {
     local seen_still=" "
     for wad in "${needed[@]+"${needed[@]}"}"; do
         is_freedoom_name "$wad" && continue
+        if [[ "$wad" == blasphem.wad ]]; then
+            case "$seen_still" in *" ${wad} "*) continue ;; esac
+            seen_still+="${wad} "
+            fetch_blasphemer || true
+            continue
+        fi
         wad_present "$wad" && continue
         case "$seen_still" in
             *" ${wad} "*) continue ;;
@@ -2512,6 +2625,179 @@ restart_daemon_after_update() {
 }
 
 # ---------------------------------------------------------------------------
+# Public slots
+#
+# A slot is a directory under WEBDIR, written by the page. These commands
+# fetch its wads and open or close its session. They never read CFGDIR, so a
+# name that exists only as a permanent server is not a slot.
+# ---------------------------------------------------------------------------
+
+web_slot_dir() {
+    local name="$1"
+    validate_server_name "$name" || return 1
+    [[ -f "${WEB_CFG}/slots/${name}" && ! -L "${WEB_CFG}/slots/${name}" ]] || return 1
+    [[ -d "${WEBDIR}/${name}" && ! -L "${WEBDIR}/${name}" ]] || return 1
+    printf '%s\n' "${WEBDIR}/${name}"
+}
+
+web_note() {
+    local name="$1" text="$2"
+    mkdir -p "${WEBDIR}/${name}"
+    printf '%s\n' "$text" > "${WEBDIR}/${name}/state"
+}
+
+# Same checks as a permanent server, but the files live under WEBDIR.
+# CFGDIR is pointed at WEBDIR for the length of the call, then restored.
+web_with_dir() {
+    local name="$1"
+    shift
+    local saved="$CFGDIR"
+    web_slot_dir "$name" >/dev/null || return 1
+    CFGDIR="$WEBDIR"
+    local rc=0
+    "$@" || rc=$?
+    CFGDIR="$saved"
+    return "$rc"
+}
+
+web_start() {
+    local name="$1"
+    local dir port
+    dir="$(web_slot_dir "$name")" || { printf 'no such slot\n'; return 1; }
+    [[ -f "$dir/$name.cfg" && ! -L "$dir/$name.cfg" && -f "$dir/$name.rsp" && ! -L "$dir/$name.rsp" ]] || return 1
+    if session_running "$name"; then
+        printf 'already running\n'
+        return 0
+    fi
+    if [[ ! -x "$ZSERV_BIN" ]]; then
+        web_note "$name" "zserv binary missing"
+        return 1
+    fi
+    if ! port="$(web_with_dir "$name" server_port "$name")" || ! command -v ss >/dev/null || ! port_is_free "$port"; then
+        web_note "$name" "port unavailable"
+        return 1
+    fi
+    kill_session_if_any "$name"
+    web_note "$name" "downloading wads"
+    if ! (CFGDIR="$WEBDIR"; run_server "$name" web); then
+        web_note "$name" "not started"
+        return 1
+    fi
+    web_note "$name" "running"
+    printf 'running\n'
+}
+
+web_stop() {
+    local name="$1"
+    web_slot_dir "$name" >/dev/null || { printf 'no such slot\n'; return 1; }
+    kill_session_if_any "$name"
+    web_note "$name" "stopped"
+    printf 'stopped\n'
+}
+
+web_status() {
+    local name="$1" note=""
+    web_slot_dir "$name" >/dev/null || { printf 'no such slot\n'; return 1; }
+    if session_running "$name"; then
+        printf 'running\n'
+        return 0
+    fi
+    [[ -f "${WEBDIR}/${name}/state" ]] && note="$(head -n 1 "${WEBDIR}/${name}/state")"
+    [[ "$note" != running ]] || note="not running"
+    printf '%s\n' "${note:-free}"
+}
+
+web_console() {
+    local name="$1" raw="" hard=""
+    web_slot_dir "$name" >/dev/null || return 1
+    case "$SESSION_TYPE" in
+        screen)
+            hard="${WEBDIR}/${name}/hardcopy"
+            screen -S "$name" -X hardcopy -h "$hard" >/dev/null 2>&1 || true
+            [[ -f "$hard" ]] && raw="$(cat "$hard")"
+            rm -f -- "$hard"
+            ;;
+        tmux)
+            raw="$(tmux capture-pane -p -t "=$name" -S -200 2>/dev/null || true)"
+            ;;
+    esac
+    printf '%s\n' "$raw"
+}
+
+# zserv_web.py next to this script, or the installed copy under USERBIN.
+web_page_script() {
+    local dir candidate
+    dir="$(dirname "$(self_path)")"
+    for candidate in "${dir}/zserv_web.py" "${USERBIN}/zserv_web.py"; do
+        [[ -f "$candidate" ]] || continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+# Started inside the daemon's process group, so daemon stop's signal reaches
+# it. The page binds the configured address. WEB=0 leaves it down.
+web_page_start() {
+    local script py
+    [[ "$WEB" == "1" ]] || return 0
+    script="$(web_page_script)" || {
+        daemon_log "web page is not installed"
+        return 0
+    }
+    py="$(command -v python3 || true)"
+    [[ -n "$py" ]] || return 0
+    (
+        exec 8>&- 9>&-
+        INSTALL_DIR="$INSTALL_DIR" WEB_RUN="$WEBDIR" WEB_CFG="$WEB_CFG" WADDIR="$WADDIR" \
+            ZSERV_BIN="$ZSERV_BIN" ZSERV_MANAGER="$(self_path)" \
+            WEB_BIND="$WEB_BIND" WEB_PORT="$WEB_PORT" SESSION_TYPE="$SESSION_TYPE" \
+            WEB_ALLOWED_NETWORKS="$WEB_ALLOWED_NETWORKS" WEB_ALLOWED_HOSTS="$WEB_ALLOWED_HOSTS" \
+            WEB_TIMEOUT="$WEB_TIMEOUT" WEB_MAX_CLIENTS="$WEB_MAX_CLIENTS" WEB_CAPTCHA_TTL="$WEB_CAPTCHA_TTL" \
+            exec "$py" "$script" --serve
+    ) >>"${LOGDIR}/web.log" 2>&1 &
+    daemon_log "starting web page on ${WEB_BIND}:${WEB_PORT}; see ${LOGDIR}/web.log"
+}
+
+web_main() {
+    local sub="${1:-}" name="${2:-}" dir
+    [[ -z "${3:-}" ]] || die "Usage: $0 web start|stop|status|console <slot>"
+    case "$sub" in
+        start|stop|status|console)
+            [[ -n "$name" ]] || die "Usage: $0 web ${sub} <slot>"
+            ;;
+        *)
+            die "Usage: $0 web start|stop|status|console <slot>"
+            ;;
+    esac
+    dir="$(web_slot_dir "$name")" || { printf 'no such slot\n'; return 1; }
+    require_session
+    # A separate multiplexer namespace keeps a matching permanent name out
+    # of web status, stop and console operations.
+    case "$SESSION_TYPE" in
+        tmux)
+            unset TMUX
+            tmux() { command tmux -S "${WEBDIR}/tmux.sock" "$@"; }
+            ;;
+        screen)
+            export SCREENDIR="${WEBDIR}/screen"
+            mkdir -p -- "$SCREENDIR"
+            chmod 700 -- "$SCREENDIR"
+            ;;
+    esac
+    if [[ "$sub" == start || "$sub" == stop ]]; then
+        exec 9>"$dir/.operation.lock"
+        flock -n 9 || { printf 'slot busy\n'; return 1; }
+    fi
+    case "$sub" in
+        start) web_start "$name" ;;
+        stop) web_stop "$name" ;;
+        status) web_status "$name" ;;
+        console) web_console "$name" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
 # Help and entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2523,14 +2809,16 @@ Usage: ${MANAGER_NAME} <command> [options]
 
 This script does not install itself. First install is:
   curl -fsSL ${LATEST_BASE}/${INSTALLER_NAME} | bash
-From a checkout, the installer sits next to this file:
-  ./${INSTALLER_NAME}
+From the root of a checkout:
+  ./src/${INSTALLER_NAME}
 
 Commands:
   daemon start        Run the manager as a daemon if it is not already running
   daemon stop         Stop the daemon and leave server sessions as they are
   daemon restart      Stop the daemon, then start it again
   daemon status       Say whether the daemon is up, then list the servers
+  enable <name>|--all   Remove nostart; start the daemon if needed
+  disable <name>|--all  Create nostart; the daemon stops disabled servers
   start <name>        Fetch wads, then start that server if it is down
   start --all         Delete stopped, then start every server that is down
   stop <name>         Stop that server and keep the daemon from starting it
@@ -2547,11 +2835,15 @@ Commands:
   getwads --all       Download missing wads for every server. Skip files already present. One failure does not stop the rest. Prints what to copy by hand
   getwads <name>      Same, for one server, then return
   rotate              Copytruncate logs, gzip the copies, drop archives older than 30 days
+  web start <slot>    Fetch wads and start the slot under ${WEBDIR}/<slot>
+  web stop <slot>     Stop that slot's session
+  web status <slot>   Print one line: running, or the note left by the last start
+  web console <slot>  Print the session pane
   help                Show this message
 
 A server is a directory ${CFGDIR}/<name>/ containing <name>.cfg and <name>.rsp.
-Create ${CFGDIR}/<name>/nostart to keep it from starting. stop writes
-${CFGDIR}/<name>/stopped. start and restart delete that file. nostart stays.
+Enable and disable apply to servers in ${CFGDIR} and preserve stopped.
+Use start or restart to clear stopped on an enabled server.
 Names may contain letters, digits, '.', '_' and '-'.
 
 Environment (all optional):
@@ -2560,16 +2852,26 @@ Environment (all optional):
   MAXCRASH        Start failures before the daemon backs off (default: ${MAXCRASH})
   RESTART_DELAY   Seconds of backoff per failure after that (default: ${RESTART_DELAY})
   DAEMON_INTERVAL Seconds between config checks (default: ${DAEMON_INTERVAL})
+  DAEMON_REPLY_TIMEOUT  Seconds to wait for a daemon reply (default: ${DAEMON_REPLY_TIMEOUT})
   CONFIG_SETTLE   Seconds a config edit must sit still (default: ${CONFIG_SETTLE})
   LOG_DEBUG       1 also logs checks that changed nothing (default: ${LOG_DEBUG})
   SESSION_TYPE    Force 'tmux' or 'screen' (default: tmux if present, else screen)
+  WEB             1 starts the slot page with the daemon (default: 0)
+  WEB_CFG         Web slot templates and definitions (default: ${WEB_CFG})
+  WEBDIR          Web slot runtime directory (default: ${WEBDIR})
+  WEB_BIND        Address the page listens on (default: 127.0.0.1)
+  WEB_PORT        Port of the page (default: 8092)
+  WEB_ALLOWED_NETWORKS  Comma-separated client IPs or CIDRs; required off loopback
+  WEB_ALLOWED_HOSTS     Extra HTTP hostnames, comma-separated
+  WEB_TIMEOUT           Inactive HTTP socket timeout (default: 15 seconds)
+  WEB_MAX_CLIENTS       Simultaneous HTTP connections (default: 64)
+  WEB_CAPTCHA_TTL       Captcha token lifetime (default: 300 seconds)
   ZSERV_BIN       zserv binary (default: ${ZSERV_BIN})
   GETWAD_BIN      getwad binary (default: ${GETWAD_BIN})
   GETWAD_REPO     GitHub repo of the v* releases (default: ${GETWAD_REPO})
-  WAD_EXTENSIONS  Archive members to install (default: ${WAD_EXTENSIONS})
 
-A server starts only when every -iwad, -file and optional_wads name is a
-non-empty file in ${WADDIR}.
+A server starts only when every -iwad, -file and optional_wads file is ready
+in ${WADDIR}. Each .wad is checked before use.
 
 Cron, written by ${INSTALLER_NAME} for the current user:
   @reboot          daemon start
@@ -2627,6 +2929,10 @@ main() {
                     ;;
             esac
             ;;
+        enable|disable)
+            [[ $# -eq 2 && -n "${2:-}" ]] || die "Usage: $0 ${cmd} <server-name>|--all"
+            set_servers_enabled "$cmd" "$2"
+            ;;
         start|start-all)
             # start-all with no argument is the old cron form. It means every server.
             # Both forms are requests to the daemon, which is what keeps cron and
@@ -2682,6 +2988,7 @@ main() {
             fi
             ;;
         rotate) rotate_logs ;;
+        web) web_main "${@:2}" ;;
         *)
             log "❌ Unknown command: ${cmd}"
             log "Run: $0 help"

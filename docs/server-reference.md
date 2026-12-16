@@ -11,7 +11,7 @@ The Linux `zserv` binary is a 32-bit executable. Two instances must not share a 
 
 ## Command line
 
-A response file is passed as `@file`. The manager writes `cfg/<name>/<name>.rsp` and starts:
+Put the response file in `cfg/<name>/<name>.rsp`. The manager reads it and starts:
 
 ```text
 zserv -waddir <wads> @<name>.rsp
@@ -79,15 +79,15 @@ Free replacements, all BSD-licensed and published by the FreeDoom project:
 | `hexen.wad`, `hexdd.wad` | none | No finished free Hexen IWAD |
 | `strife.wad`, `voices.wad` | none | No finished free Strife IWAD |
 
-A commercial file that is already a regular file in `wads/`, and is not the FreeDoom inode, is never replaced or deleted. The stand-in is a hard link: a second name for that inode, which `stat` reports as a regular file. A leftover symlink under the commercial name is removed and replaced with that hard link. Replace the commercial name with the real wad; `freedoom1.wad` or `freedoom2.wad` stays.
+A valid commercial IWAD you supply takes precedence over its FreeDoom stand-in. Replace the commercial filename to use your own copy.
 
 Blasphemer 0.1.8, BSD-3-Clause: <https://github.com/Blasphemer/blasphemer/releases/download/v0.1.8/blasphem-0.1.8.zip>
 
 `auto_altwads 1` lets a client that only has FreeDoom join a server loaded with the commercial IWAD. It does not put the commercial file on the server. Until that file is supplied, `-iwad doom.wad` still starts because `doom.wad` is a hard link to `freedoom1.wad`, a regular file of the same bytes. The same holds for `doom2.wad`. It does not hold for Heretic: there is no link, and `-iwad` has to name `blasphem.wad` or the real `heretic.wad`.
 
-The FreeDoom and Blasphemer files the manager installs are stamped with the version that wrote them. Change `FREEDOOM_VERSION` or `BLASPHEMER_VERSION` and the next `getwads` downloads that release and replaces the file. A server that still has the old file open keeps the old inode. Every directory name of that inode is unlinked, the new file takes the FreeDoom name, and each commercial name this run asked for is hard-linked again. The next start loads the new bytes. A wad placed by hand has no stamp and is not replaced.
+Use [FreeDoom 0.12.1](https://github.com/freedoom/freedoom/releases/tag/v0.12.1), the manager's default, for ZDaemon compatibility. If you have configured a different FreeDoom release, set `FREEDOOM_VERSION=0.12.1` and point `FREEDOOM_URL` at the matching archive or unset it to use the default source. Run `getwads <name>` to refresh managed files, then restart your server.
 
-Current FreeDoom release used by `getwads`: <https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip>
+Use `BLASPHEMER_VERSION` to select the Blasphemer release for Heretic servers. Run `getwads <name>` before restarting to load the selected version.
 
 ## GetWAD
 
@@ -97,11 +97,12 @@ GetWAD finds a wad by name, downloads the archive, unpacks it and drops the wad 
 getwad [-d wad_directory] wad_name [wad_name ...]
 ```
 
-Exit status: 0 found, 2 not found, 1 usage or a missing wad directory. It contacts `getwad.zdaemon.org` for the search list, then the listed pages. It understands HTTP, HTTPS and FTP, and wad/pk3/pk7/zip. A URL without `%s` is a directory listing. Every listing is read before any search page, and Google is the last search. A link whose own name, before `?`, has no extension is not a file and is not fetched. The link taken is the wad itself, then the `.zip` of that basename. When neither is linked, the next candidate is the `.zip` whose name is that basename with the last letter dropped, and after that a longer `.zip` whose name starts with the basename. A query string is not part of the filename. Each of those archives is read from its tail first, when the server answers `206 Partial Content`: the end record (comment included) and then only the central directory. If that directory names a file still missing, the archive is downloaded once and each matching `.wad` still missing is installed from it. A server that ignores ranges and answers `200` is left alone. A wad installed from one archive is not looked up again. Members whose extension is not in `WAD_EXTENSIONS` (default `.wad`), including pk3, are not installed. The installed file name is lowercase, whatever case the archive used. The copy built here reads and writes `getwad.ini` beside the binary (the file shipped in the release). The search list includes doom.dogsoft.net: `getwad.php?search=NAME.wad` returns the zip of that exact wad name.
+Exit status: `0` for all requested names found, `2` for a missing name, and `1` for usage or setup errors. Edit `getwad.ini` next to the executable to configure sources. The checkout uses [`templates/getwad/getwad.ini`](../templates/getwad/getwad.ini) as its default; see the [standalone example](../examples/getwad/getwad.ini) and the [upstream manual](getwad/getwad.htm).
 
-The manager calls it only for non-commercial names. A name in the commercial table above is fetched as FreeDoom instead.
+GetWAD tries directory listings before search URLs containing `%s`; Google is last when enabled. It tries matching WAD or ZIP links and can probe a similarly named ZIP via HTTP ranges. One archive can supply several requested WADs, with names installed in lowercase. Set `install_ext` in `[Options]` to change the extensions eligible for batch extraction from a ZIP (default `.wad`).
 
-Where the `getwad` binary itself comes from depends on how the manager was installed:
+Set `refresh_master=0` in `[Options]` to use only your configured search sources. After an interrupted standalone download, run GetWAD again with the same destination to clear abandoned staging files. GetWAD verifies the size and CRC of a ZIP member and the structure of each `.wad` before installation.
 
-- `./zserv_manager_install.sh` inside a checkout runs `make -C getwad`. That needs `cc`, `make`, `libcurl` and the zlib headers (`zlib1g-dev` on Debian). It does not download a binary, and it does not fall back to a download if the build fails.
-- `curl -fsSL .../releases/latest/download/zserv_manager_install.sh | bash` has no sources. The installer downloads `getwad` from the release marked `latest` and stops if it is missing. It never compiles. That binary is static: curl, TLS and zlib are inside it, so the machine does not need its own libcurl and the glibc version does not matter. `releases/download/latest/` (the word in the tag position) is a 404 and is not used.
+A failed transfer or a rejected file moves the search to the next matching link or source. HTTP connection setup and inactivity, including before the first byte, each have a 30-second limit. A transfer that keeps receiving data has no overall deadline. `NOT FOUND` is reported for a name after its enabled sources have been tried without a verified download.
+
+For the manager's download rules for particular IWADs, see the [WAD table](../README.md#wads). Follow the [installation guide](../README.md#install) to build GetWAD from source or install the static release binary.
