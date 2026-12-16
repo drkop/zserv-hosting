@@ -2,4 +2,5 @@
 # <name> is the directory and the session. Letters, digits, dot, underscore, dash.
 name = slot1
 port = 11666
+gametype = 0
 hostname = "Zserv-Hosting slot 1"

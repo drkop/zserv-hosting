@@ -20,4 +20,12 @@ docker exec zserv-deb13 bash -c '
 
 The download checks use a local HTTP server and take a little over a minute because they exercise the production inactivity timeout. The web checks use temporary configurations and isolated session names. The release checks verify the archive, static binary, stable asset names, checksums and packaging exclusions.
 
+For the browser regression, install `chromium` and `chromium-driver` in the sandbox, then run:
+
+```bash
+docker exec -e PYTHONDONTWRITEBYTECODE=1 zserv-deb13 python3 /src/tests/zserv_web_browser_test.py
+```
+
+This opens the slot page locally and exercises the visible mask fields, grouped Advanced checkboxes, presets and the Start form in the real browser.
+
 The installer check needs root in the sandbox. It creates and removes a disposable user and crontab, serves the release assets over loopback, and downloads the current ZDaemon server binary once. The archive and pipe cases use that freshly provisioned engine in separate installation trees. The checkout case skips IWAD downloads while the samples are disabled, then enables `coop`, verifies that the manager fetched FreeDoom 0.12.1 using its shipped settings, and checks that ZDaemon loads MAP01. It exercises both marker commands for one server and `--all`.

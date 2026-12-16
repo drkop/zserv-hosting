@@ -10,7 +10,7 @@ From the checkout root, as the user who runs the manager:
 ./src/zserv_manager_install.sh
 base="${INSTALL_DIR:-$HOME/zserv-hosting}"
 userbin="${USERBIN:-$HOME/bin}"
-install -m 644 src/zserv_web.py "$userbin/zserv_web.py"
+install -m 644 src/zserv_web.py src/zserv_dmflags.py "$userbin/"
 install -d "$base/web-cfg/slots"
 install -m 644 templates/web/template.cfg "$base/web-cfg/template.cfg"
 install -m 644 examples/web/slot1 "$base/web-cfg/slots/slot1"
@@ -18,7 +18,9 @@ install -m 644 examples/web/slot1 "$base/web-cfg/slots/slot1"
 
 Each regular file in `web-cfg/slots/` defines one card. Edit its `port` and `hostname`; give each slot a free TCP/UDP port. If you set `name`, match the filename. Use letters, digits, `.`, `_` and `-` and start the filename with a letter or digit. Stop a slot before removing its definition.
 
-Edit `web-cfg/template.cfg` to change the form defaults. The application validates editable settings, and reads the port and launcher name from the slot definition. The web slot's generated `.cfg` and `.rsp` live under `run/web/<name>/` alongside its state. Web sessions use a separate multiplexer namespace from permanent servers.
+Set the slot's `gametype` for a per-slot mode, or omit it to use the template's `gametype`. In `web-cfg/template.cfg`, set the `iwad`, the space-separated `pwads`, the map rotation and the other operator settings. The default IWAD is `freedoom2.wad`. Only the three DM masks are editable from the page. Generated `.cfg` and `.rsp` files live in `run/web/<name>/` alongside the slot state.
+
+When deploying the editor to an existing installation, copy both Python files together. Keep the existing slot definitions, and put the IWAD and any PWADs you want to use in the operator template before restarting the daemon.
 
 ## Start the listener
 
@@ -49,6 +51,16 @@ Use `0.0.0.0` or `::` to listen on all IPv4 or IPv6 interfaces, respectively. On
 
 ## Use a slot
 
-Open **Settings**, choose an IWAD and any PWADs from the available files or enter their names, then click **Save**. Answer the question on the card and click **Start**. Reload to see whether WAD downloads and startup finished. The manager fetches missing files. If the answer was rejected, reload for a new question.
+Edit `dmflags`, `dmflags2` and `dmflags3` directly on the slot card as unsigned decimal masks (`0` through `4294967295`), or choose a preset to set all three. Open **Advanced** for the checkboxes, grouped by mask. Editing a number updates its checkboxes immediately; toggling a checkbox updates only that bit and preserves unlisted bits.
+
+Answer the question on the card and click **Start** to apply the current masks. Edits stay on the page until you submit them with **Start**. Return to the slot page to check startup progress; the fields show the last submitted masks used to build the slot configuration, or the template defaults for a new slot.
+
+| Slot mode | Presets |
+| --- | --- |
+| PvP: Deathmatch or Duel | OS, OS Strict, NS, NS Plus |
+| PvE: Coop or Survival | Easy, Normal, Pain |
+| Team: TDM, CTF, DDOM or KOTH | Manual masks only |
+
+The presets are web profiles based on the [ZDaemon DMFLAGS calculator](https://www.zdaemon.org/?CMD=info&NAME=dmflags), not official profiles with the same names. OS Strict clears `sv_multikeybinds`, which stops engine aliases and bindings from triggering multiple keys at the same time. It is not a blanket ban on client scripts, external macros, or normal key bindings. NS disallows jumping; NS Plus allows it. PvE profiles change DM flags only: Easy adds spawn protection and a shotgun start to Normal; Pain adds fast monsters, double monster health and double monster damage. `skill` remains an operator setting. Individual flags apply in the game modes supported by ZDaemon.
 
 Click **Stop** to end the session once startup has finished. Use **Console** to see up to 20 lines after basic redaction. Restrict access to trusted clients; the filter cannot guarantee that all sensitive console text is removed. Stop idle slots manually. See the [decision log](web-decisions.md) for the watcher and release plans.

@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,8 @@ def write(path, text):
 
 def setup():
     shutil.copytree(ROOT / "templates" / "web", web.WEB_CFG, dirs_exist_ok=True)
+    with open(Path(web.WEB_CFG, "template.cfg"), "a", encoding="utf-8") as template:
+        template.write('\npwads "sample.wad"\npassword "test-only-secret"\n')
     write(os.path.join(web.WEB_CFG, "slots", "slot1"),
           'name = slot1\nport = 11666\nhostname = "Slot One"\n')
     write(os.path.join(TMP, "cfg", "pain", "pain.cfg"), 'hostname "pain"\n')
@@ -63,12 +66,9 @@ def setup():
 
 def form_for(**extra):
     base = {
-        "iwad": ["freedoom2.wad"],
-        "pwad": ["sample.wad"],
-        "addmap": ["map01"],
-        "skill": ["4"],
-        "maxclients": ["8"],
-        "maxplayers": ["4"],
+        "dmflags": ["65536"],
+        "dmflags2": ["32768"],
+        "dmflags3": ["4294967295"],
     }
     base.update(extra)
     return base
@@ -88,24 +88,36 @@ def test_assemble_rejects():
         "hostname": ["Hijack"],
         "port": ["1"],
         "email": ["a@b.c"],
+        "skill": ["4"],
+        "gametype": ["4"],
+        "addmap": ["map09"],
+        "iwad_custom": ["other.wad"],
+        "pwad": ["other.wad"],
+        "password": ["override-password"],
     }))
     check("assemble wrote", directory is not None and not errors)
     cfg = open(os.path.join(directory, "slot1.cfg"), encoding="utf-8").read()
     rsp = open(os.path.join(directory, "slot1.rsp"), encoding="utf-8").read()
-    check("rcon not written", "rcon_password" not in cfg and "secret" not in cfg)
+    check("rcon not written", "rcon_password" not in cfg and "override-password" not in cfg)
     check("hostname from slot file", 'hostname "Slot One"' in cfg)
     check("request hostname ignored", "Hijack" not in cfg)
     check("port from slot file", "-port 11666" in rsp)
     check("request port ignored", "-port 1\n" not in rsp and "-port 1 " not in rsp)
     check("no waddir flag", "-waddir" not in rsp)
-    check("skill applied", "skill 4" in cfg)
-    check("pwad kept", "-file sample.wad" in rsp)
+    check("fixed cvars come from the template", {"skill 3", "gametype 0", "addmap map01"} <= set(cfg.splitlines())
+          and "map09" not in cfg)
+    check("fixed WADs come from the template", {"-iwad freedoom2.wad", "-file sample.wad"} <= set(rsp.splitlines())
+          and "other.wad" not in rsp)
+    check("all three masks are written using signed engine values", {"dmflags 65536", "dmflags2 32768", "dmflags3 -1"}
+          <= set(cfg.splitlines()))
     check("cfg tree untouched", not os.path.exists(os.path.join(TMP, "cfg", "slot1")))
-    bad, bad_errors = web.assemble(slot, {"iwad": ["../bin/zserv"], "iwad_custom": ["../bin/zserv"]})
-    check("path wad rejected", bad is None and "iwad" in bad_errors)
-    newline, nl_errors = web.assemble(slot, form_for(**{"motd": ["hello\nrcon_password secret"]}))
-    check("invalid settings leave existing cfg untouched", newline is None and "motd" in nl_errors
-          and Path(directory, "slot1.cfg").read_text() == cfg)
+    for bad_value in ("", "-1", "4294967296", "1e3", "1.5", "1\nset skill 4"):
+        bad, errors = web.assemble(slot, {"dmflags3": [bad_value]})
+        check(f"reject invalid mask {bad_value!r}", bad is None and errors == ["dmflags3"])
+    check("invalid settings leave existing cfg untouched", Path(directory, "slot1.cfg").read_text() == cfg)
+    values, _, _, _, errors = web.fields_from_body({**slot, "gametype": "4"}, {"dmflags": "0", "gametype": "9"})
+    check("administrator can select a mode for each slot", not errors and values["gametype"] == "4")
+    check("missing inputs preserve saved masks", values["dmflags2"] == "32768" and values["dmflags3"] == "4294967295")
 
 
 def test_captcha():
@@ -148,6 +160,26 @@ def test_captcha_storage():
             check("expired captcha is no longer valid", not web.captcha_ok("slot1", latest, c + d))
             web.issue_captcha("slot1")
             check("issuing a captcha removes expired entries", len(web.CAPTCHAS) == 1)
+
+
+def test_flag_catalog():
+    check("catalog has three mask groups with every documented bit", [len(group) for group in web.OPTIONS] == [31, 31, 8])
+    for options in web.OPTIONS:
+        check("each option has a distinct 32-bit position", len({bit for bit, _, _ in options}) == len(options)
+              and all(0 <= bit < 32 for bit, _, _ in options))
+    pvp = web.PRESETS["PvP"]
+    check("OS Strict clears only the multi-key binding bit", (pvp["OS"][0] ^ pvp["OS Strict"][0]) == 1 << 30
+          and not (pvp["OS Strict"][0] & (1 << 30)) and pvp["OS"][1:] == pvp["OS Strict"][1:])
+    check("NS Plus clears only the no-jump bit", (pvp["NS"][0] ^ pvp["NS Plus"][0]) == 1 << 16
+          and not (pvp["NS Plus"][0] & (1 << 16)) and pvp["NS"][1:] == pvp["NS Plus"][1:])
+    defaults = web.template_defaults()
+    masks = dict.fromkeys(web.MASK_NAMES, "0")
+    pve = web.flag_editor("coop", {**defaults, "gametype": "4"}, masks)
+    team = web.flag_editor("ctf", {**defaults, "gametype": "3"}, masks)
+    check("PvE presets are available for Survival", all(label in pve for label in ("Easy", "Normal", "Pain"))
+          and "OS Strict" not in pve)
+    check("Team only offers manual masks", "CTF (Team)" in team and "data-preset" not in team
+          and "data-flag" in team)
 
 
 def test_console_filter():
@@ -229,7 +261,7 @@ def test_http():
     thread.start()
     try:
         url = f"http://127.0.0.1:{web.PORT}"
-        web.assemble(web.slot_by_name("slot1"), form_for(password="test-only-secret"))
+        web.assemble(web.slot_by_name("slot1"), form_for())
         with urllib.request.urlopen(url + "/", timeout=5) as response:
             page = response.read().decode("utf-8")
             check("HTTP response hides interpreter version", response.headers["Server"] == "zserv-web")
@@ -241,7 +273,13 @@ def test_http():
         check("page lists slot1", "slot1" in page and "11666" in page)
         check("page has no pain server", 'data-slot="pain"' not in page)
         check("captcha is on the card", "captcha_answer" in page and ">Start<" in page)
-        check("hostname is readonly", "Slot One" in page and "readonly" in page)
+        check("launcher name is shown as text", "Launcher name: Slot One" in page)
+        check("only the masks are editable server settings", all(f'name="{name}"' in page for name in web.MASK_NAMES)
+              and all(f'name="{name}"' not in page for name in (
+                  "hostname", "port", "iwad", "pwad", "gametype", "password", "skill", "addmap")))
+        check("card has no separate settings submission", "/slot/slot1/settings" not in page and ">Save<" not in page)
+        check("Advanced and PvP preset labels are present", 'tabindex="-1">Advanced</button>' in page
+              and all(label in page for label in ("OS Strict", "NS Plus")))
         try:
             urllib.request.urlopen("http://127.0.0.1:%d/slot/pain/console" % web.PORT, timeout=5)
             check("unknown slot 404", False)
@@ -262,18 +300,22 @@ def test_http():
             check("path slot 404", False)
         except urllib.error.HTTPError as exc:
             check("path slot 404", exc.code == 404)
-        target = url + "/slot/slot1/settings"
+        target = url + "/slot/slot1/start"
+        token, left, right = web.issue_captcha("slot1")
+        bad_mask = urlencode({"captcha_token": token, "captcha_answer": left + right, "dmflags2": "NaN"}).encode()
         cases = [
             (b"", {"Content-Type": "text/plain"}, 415),
             (b"iwad=freedoom2.wad", {"Origin": "https://example.test"}, 403),
             (b"iwad=freedoom2.wad", {"Host": "example.test"}, 400),
             (b"", {"Content-Length": "invalid"}, 400),
             (b"", {"Content-Length": str(web.MAX_BODY + 1)}, 413),
-            (b"iwad=freedoom2.wad&skill=2&skill=3", {}, 400),
-            (b"iwad=freedoom2.wad&sv_aircontrol=NaN", {}, 400),
+            (b"dmflags=2&dmflags=3", {}, 400),
+            (bad_mask, {}, 400),
         ]
         rsp = Path(web.WEB_RUN, "slot1", "slot1.rsp")
+        cfg = rsp.with_suffix(".cfg")
         before = rsp.read_bytes()
+        before_cfg = cfg.read_bytes()
         for data, headers, expected in cases:
             request = urllib.request.Request(target, data=data, headers=headers)
             try:
@@ -282,14 +324,47 @@ def test_http():
             except urllib.error.HTTPError as exc:
                 check(f"HTTP validation returns {expected}", exc.code == expected)
                 exc.close()
-        check("rejected requests leave runtime config untouched", rsp.read_bytes() == before)
-        with patch.object(web, "launch_slot", return_value=(False, "test only")) as launch:
-            token, left, right = web.issue_captcha("slot1")
-            request = urllib.request.Request(url + "/slot/slot1/start", data=(
-                f"captcha_token={token}&captcha_answer={left + right}").encode())
+        check("rejected requests leave runtime config untouched",
+              rsp.read_bytes() == before and cfg.read_bytes() == before_cfg)
+
+        high_bit = str(1 << 31)
+        form = {"dmflags": high_bit, "dmflags2": "16", "dmflags3": "128",
+                "gametype": "4", "iwad": "other.wad", "skill": "4", "port": "1"}
+        try:
+            urllib.request.urlopen(url + "/slot/slot1/settings", data=urlencode(form).encode(), timeout=3).close()
+            check("separate settings endpoint is absent", False)
+        except urllib.error.HTTPError as exc:
+            check("separate settings endpoint is absent", exc.code == 404 and cfg.read_bytes() == before_cfg)
+            exc.close()
+        token, left, right = web.issue_captcha("slot1")
+        form.update(captcha_token=token, captcha_answer=left + right)
+        request = urllib.request.Request(target, data=urlencode(form).encode())
+        with patch.object(web, "session_running", return_value=True):
+            try:
+                urllib.request.urlopen(request, timeout=5).close()
+                check("busy slot refuses new masks", False)
+            except urllib.error.HTTPError as exc:
+                check("busy slot refuses new masks", exc.code == 400 and exc.read() == b"slot busy"
+                      and cfg.read_bytes() == before_cfg)
+                exc.close()
+        token, left, right = web.issue_captcha("slot1")
+        form.update(captcha_token=token, captcha_answer=left + right)
+        request = urllib.request.Request(target, data=urlencode(form).encode())
+        launched = threading.Event()
+        read_by_worker = []
+
+        def launch(slot):
+            read_by_worker.append(set(cfg.read_text().splitlines()))
+            launched.set()
+            return False, "test only"
+
+        with patch.object(web, "launch_slot", side_effect=launch) as worker:
             with urllib.request.urlopen(request, timeout=5) as result:
-                check("start form uses saved settings and returns 202", result.status == 202)
-            check("page delegates launch exactly once", launch.call_count == 1)
+                check("Start accepts current masks and returns 202", result.status == 202)
+            check("page delegates launch exactly once", launched.wait(5) and worker.call_count == 1)
+            check("launch reads the current masks and fixed operator settings",
+                  bool(read_by_worker) and {f"dmflags -{high_bit}", "dmflags2 16", "dmflags3 128", "gametype 0", "skill 3"}
+                  <= read_by_worker[0] and rsp.read_bytes() == before)
     finally:
         server.shutdown()
         server.server_close()
@@ -329,16 +404,25 @@ def test_listeners():
                     else:
                         check(f"bind {bind} refuses other address or peer", False)
                 if bind == "127.0.0.1":
-                    with socket.create_connection((accepted, server.server_port), timeout=3) as silent:
+                    def wait_active(present):
                         deadline = time.monotonic() + 0.75
-                        while not server.active and time.monotonic() < deadline:
+                        while time.monotonic() < deadline:
+                            with server.active_lock:
+                                if bool(server.active) == present:
+                                    return True
                             time.sleep(0.01)
+                        return False
+
+                    check("completed request releases its connection", wait_active(False))
+                    with socket.create_connection((accepted, server.server_port), timeout=3) as silent:
+                        check("silent request is admitted before testing the cap", wait_active(True))
                         try:
                             opener.open(f"http://{host}:{server.server_port}/", timeout=3).close()
                             check("listener enforces its concurrent connection cap", False)
                         except OSError:
                             check("listener enforces its concurrent connection cap", True)
                         check("silent connection expires", silent.recv(1) == b"")
+                    check("timed-out request releases its connection", wait_active(False))
                     with opener.open(f"http://{host}:{server.server_port}/", timeout=3) as response:
                         check("listener recovers capacity after timeout", response.status == 200)
             finally:
@@ -373,6 +457,7 @@ def main():
         test_assemble_rejects()
         test_captcha()
         test_captcha_storage()
+        test_flag_catalog()
         test_console_filter()
         test_idle()
         test_http()

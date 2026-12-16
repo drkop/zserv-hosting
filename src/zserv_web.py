@@ -9,7 +9,7 @@ web slot and never brings one back after a reboot.
 
 Captcha: an arithmetic challenge is issued by this process. Start is refused
 unless the answer matches a still-fresh token, and that token is spent by
-the request. Stop, settings and the console do not ask.
+the request. Stop and the console do not ask.
 """
 
 import html
@@ -26,6 +26,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+from zserv_dmflags import GAME_MODES, MASK_NAMES, MAX_MASK, OPTIONS, PRESETS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALL_DIR = os.environ.get("INSTALL_DIR", os.path.join(os.path.expanduser("~"), "zserv-hosting"))
@@ -55,8 +57,8 @@ MAP_RE = re.compile(r"^(map[0-9]{1,4}|e[0-9]m[0-9])$", re.IGNORECASE)
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 IPV6_RE = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
 
-# Names a request may set. hostname and the port come from the slot file.
-ALLOWED = {
+# Validated operator defaults. Only MASK_NAMES may be overridden by a request.
+TEMPLATE_FIELDS = {
     "maxclients": ("int", 1, 100),
     "maxplayers": ("int", 1, 100),
     "minplayers": ("int", 0, 100),
@@ -64,9 +66,8 @@ ALLOWED = {
     "sv_gravity": ("int", 0, 1600),
     "sv_aircontrol": ("float", 0.0, 1.0),
     "skill": ("int", 0, 4),
-    "dmflags": ("int", 0, 4294967295),
-    "dmflags2": ("int", 0, 4294967295),
-    "gametype": ("enum", {0, 1, 2, 3, 4, 5, 6, 9}),
+    **dict.fromkeys(MASK_NAMES, ("mask",)),
+    "gametype": ("enum", GAME_MODES),
     "timelimit": ("int", 0, 100000),
     "fraglimit": ("int", 0, 100000),
     "teamdamage": ("float", 0.0, 1.0),
@@ -87,22 +88,12 @@ ALLOWED = {
     "sleep_on_empty": ("int", 0, 2),
     "restartemptymap": ("int", 0, 2),
     "sv_randmaps": ("int", 0, 1),
-    "sv_nomonsters": ("int", 0, 1),
     "wad_downloads": ("int", 0, 1),
     "password": ("str", 64),
     "join_password": ("str", 64),
     "motd": ("str", 400),
     "optional_wads": ("wads", 16),
 }
-
-# Never written, even if a template line or a request carries the name.
-BANNED = {
-    "rcon_password", "email", "website", "banlist_url", "master_advertise",
-    "acl", "commentators", "ssd_process", "ssd_url", "http_title",
-}
-for _n in range(1, 10):
-    BANNED.add("rcon_pwd_%d" % _n)
-    BANNED.add("rcon_cmds_%d" % _n)
 
 CAPTCHAS = {}
 CAPTCHA_LOCK = threading.Lock()
@@ -156,6 +147,8 @@ def read_slot_file(path):
     if "\n" in host or len(host) > 120:
         raise ValueError("bad hostname")
     out["hostname"] = host
+    if "gametype" in out:
+        out["gametype"] = check_value(TEMPLATE_FIELDS["gametype"], out["gametype"])
     return out
 
 
@@ -185,7 +178,7 @@ def slot_by_name(name):
 
 
 def template_defaults():
-    defaults = {}
+    defaults = {**dict.fromkeys(MASK_NAMES, "0"), "gametype": "0", "__iwad__": "freedoom2.wad", "__pwads__": ""}
     maps = []
     path = os.path.join(WEB_CFG, "template.cfg")
     with open(path, "r", encoding="utf-8") as fh:
@@ -197,26 +190,28 @@ def template_defaults():
                 maps.append(line.split(None, 1)[1].strip().strip('"'))
                 continue
             parts = line.split(None, 1)
-            if len(parts) == 2 and parts[0] in ALLOWED:
-                defaults[parts[0]] = parts[1].strip().strip('"')
+            if len(parts) == 2:
+                key, value = parts
+                if key in TEMPLATE_FIELDS:
+                    defaults[key] = value.strip().strip('"')
+                elif key in ("iwad", "pwads"):
+                    defaults[f"__{key}__"] = value.strip().strip('"')
     defaults["__maps__"] = maps or ["map01"]
     return defaults
 
 
-def wad_files():
-    names = []
-    if not os.path.isdir(WADDIR):
-        return names
-    for name in sorted(os.listdir(WADDIR)):
-        if wad_name(name) and os.path.isfile(os.path.join(WADDIR, name)):
-            names.append(name.lower())
-    return names
+def slot_defaults(slot, defaults):
+    return {**defaults, "gametype": slot.get("gametype", defaults["gametype"])}
 
 
 def check_value(kind, raw):
     raw = "" if raw is None else str(raw)
     if "\n" in raw or "\r" in raw or "\x00" in raw:
         raise ValueError("newline")
+    if kind[0] == "mask":
+        if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) > MAX_MASK:
+            raise ValueError("invalid unsigned 32-bit mask")
+        return str(int(raw))
     if kind[0] == "int":
         value = int(raw)
         if not kind[1] <= value <= kind[2]:
@@ -257,27 +252,27 @@ def one(form, key, default=""):
     return raw
 
 
-def fields_from_body(form):
-    """Keep only allowed keys. hostname, port and unknown names are ignored."""
-    defaults = template_defaults()
+def fields_from_body(slot, form):
+    """Accept only masks from a request, using operator settings for the rest."""
+    defaults = slot_defaults(slot, template_defaults())
+    saved = saved_masks(slot, defaults)
     values = {}
     errors = []
-    for key, kind in ALLOWED.items():
-        if key in BANNED:
+    for key, kind in TEMPLATE_FIELDS.items():
+        if key in MASK_NAMES:
+            raw = one(form, key, saved[key])
+        elif key in defaults:
+            raw = defaults[key]
+        else:
             continue
-        raw = one(form, key, defaults.get(key, ""))
         try:
             values[key] = check_value(kind, raw)
         except (ValueError, TypeError):
             errors.append(key)
-            values[key] = defaults.get(key, "")
-    if int(values["maxplayers"]) > int(values["maxclients"]):
+    if "maxplayers" in values and "maxclients" in values and int(values["maxplayers"]) > int(values["maxclients"]):
         errors.append("maxplayers")
-        values["maxplayers"] = values["maxclients"]
     maps = []
-    raw_maps = form.get("addmap", defaults["__maps__"])
-    raw_maps = raw_maps.split() if isinstance(raw_maps, str) else " ".join(raw_maps).split()
-    for item in raw_maps:
+    for item in defaults["__maps__"]:
         item = item.strip().lower()
         if not MAP_RE.fullmatch(item) or len(maps) >= 128:
             errors.append("addmap")
@@ -286,21 +281,18 @@ def fields_from_body(form):
     if not maps:
         errors.append("addmap")
         maps = ["map01"]
-    iwad = wad_name(one(form, "iwad_custom", "").strip() or one(form, "iwad", ""))
+    iwad = wad_name(defaults["__iwad__"])
     if not iwad:
         errors.append("iwad")
     pwads = []
-    raw_pwads = form.get("pwad", [])
-    if isinstance(raw_pwads, str):
-        raw_pwads = raw_pwads.split()
-    for item in list(raw_pwads) + one(form, "pwad_extra", "").split():
+    for item in defaults["__pwads__"].split():
         got = wad_name(item)
         if item.strip() and not got:
             errors.append("pwad")
             continue
         if got and got != iwad and got not in pwads:
             pwads.append(got)
-    if len(pwads) > 16 or iwad in values["optional_wads"].split():
+    if len(pwads) > 16 or iwad in values.get("optional_wads", "").split():
         errors.append("pwad")
     return values, maps, iwad, pwads, errors
 
@@ -314,14 +306,17 @@ def build_cfg(slot, values, maps):
         "// assembled for %s" % slot["name"],
         "hostname %s" % cfg_quote(slot["hostname"]),
     ]
-    for key in sorted(ALLOWED):
-        if key in BANNED:
-            continue
-        value = values.get(key, "")
-        if ALLOWED[key][0] in ("str", "wads"):
+    # Emit the masks last among cvars so individual template options cannot
+    # accidentally reset a bit selected in the editor.
+    for key in [key for key in values if key not in MASK_NAMES] + list(MASK_NAMES):
+        value = values[key]
+        if key in MASK_NAMES and int(value) > MAX_MASK // 2:
+            # ZDaemon parses these cvars as signed 32-bit integers.
+            value = str(int(value) - (MAX_MASK + 1))
+        elif TEMPLATE_FIELDS[key][0] in ("str", "wads"):
             lines.append("%s %s" % (key, cfg_quote(value)))
-        else:
-            lines.append("%s %s" % (key, value))
+            continue
+        lines.append("%s %s" % (key, value))
     for name in maps:
         lines.append("addmap %s" % name)
     lines.append("")
@@ -354,7 +349,7 @@ def write_atomic(directory, name, text):
 
 
 def assemble(slot, form):
-    values, maps, iwad, pwads, errors = fields_from_body(form)
+    values, maps, iwad, pwads, errors = fields_from_body(slot, form)
     if errors:
         return None, errors
     directory = os.path.join(WEB_RUN, slot["name"])
@@ -452,15 +447,9 @@ def do_start(slot, form):
     with slot_lock(name):
         if name in STARTING or session_running(name):
             return False, "slot busy"
-        if "iwad" in form or "iwad_custom" in form:
-            directory, errors = assemble(slot, form)
-            if directory is None:
-                return False, "invalid settings: " + ", ".join(sorted(set(errors)))
-        else:
-            values, maps, iwad, pwads = saved_form(slot)
-            directory, errors = assemble(slot, {**values, "iwad": iwad, "addmap": maps, "pwad": pwads})
-            if directory is None:
-                return False, "save valid settings first"
+        directory, errors = assemble(slot, form)
+        if directory is None:
+            return False, "invalid settings: " + ", ".join(sorted(set(errors)))
         write_note(name, "downloading wads")
         STARTING.add(name)
         threading.Thread(target=_start_worker, args=(slot,), daemon=True).start()
@@ -570,98 +559,98 @@ def slot_status(slot):
     return read_note(slot["name"]) or "free"
 
 
-def saved_form(slot):
-    """Last assembled values, so a free slot can show them again."""
-    values = template_defaults()
-    maps = list(values.pop("__maps__"))
-    iwad = ""
-    pwads = []
+def saved_masks(slot, defaults):
+    """Seed the editor with the last assembled masks or the template defaults."""
+    values = {name: defaults[name] for name in MASK_NAMES}
     path = os.path.join(WEB_RUN, slot["name"], slot["name"] + ".cfg")
     if os.path.isfile(path):
-        maps = []
-        for raw in open(path, encoding="utf-8"):
-            line = raw.split("//", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("addmap "):
-                maps.append(line.split(None, 1)[1].strip())
-                continue
-            parts = line.split(None, 1)
-            if len(parts) == 2 and parts[0] in ALLOWED:
-                values[parts[0]] = parts[1].strip().strip('"')
-    rsp = os.path.join(WEB_RUN, slot["name"], slot["name"] + ".rsp")
-    if os.path.isfile(rsp):
-        mode = None
-        for token in open(rsp, encoding="utf-8").read().replace("\n", " ").split():
-            if token in ("-iwad", "-file"):
-                mode = token
-                continue
-            if token.startswith("-"):
-                mode = None
-                continue
-            if mode == "-iwad":
-                iwad = token
-                mode = None
-            elif mode == "-file":
-                pwads.append(token)
-    return values, maps, iwad, pwads
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                parts = raw.split("//", 1)[0].strip().split(None, 1)
+                if len(parts) == 2 and parts[0] in values:
+                    value = parts[1].strip('"')
+                    if re.fullmatch(r"-[0-9]{1,10}", value) and -(1 << 31) <= int(value) < 0:
+                        value = str(int(value) & MAX_MASK)
+                    values[parts[0]] = value
+    return values
 
 
 def esc(text):
     return html.escape(str(text), quote=True)
 
 
+def flag_editor(slot_name, defaults, masks):
+    try:
+        mode, group = GAME_MODES[int(defaults["gametype"])]
+    except (ValueError, KeyError):
+        mode, group = "Invalid game mode", None
+    numbers, advanced = [], []
+    for name, options in zip(MASK_NAMES, OPTIONS):
+        try:
+            mask = int(check_value(("mask",), masks[name]))
+        except ValueError:
+            mask = 0
+        numbers.append(f'<label>{name} <input name="{name}" data-mask="{name}" '
+                       f'inputmode="numeric" pattern="[0-9]{{1,10}}" maxlength="10" '
+                       f'value="{esc(masks[name])}" required></label>')
+        checks = []
+        for bit, cvar, label in options:
+            value = 1 << bit
+            checked = " checked" if mask & value else ""
+            checks.append(f'<label><input type="checkbox" data-flag="{name}" value="{value}"{checked}> '
+                          f'{esc(label)} <small>({cvar}: {value})</small></label>')
+        advanced.append(f'<fieldset><legend>{name}</legend>'
+                        f'<div class="flag-options">{"".join(checks)}</div></fieldset>')
+    presets = PRESETS.get(group, {})
+    if presets:
+        options = [f'<option value="{",".join(map(str, values))}">{esc(label)}</option>'
+                   for label, values in presets.items()]
+        quick = '<label>Preset <select data-preset><option value="">Custom</option>' + "".join(options) + '</select></label>'
+    else:
+        quick = '<p>Set the masks manually for this game mode.</p>'
+    mode_label = f"{mode} ({group})" if group else mode
+    prefix = f"flags-{esc(slot_name)}"
+    return (f'<p>Mode: {esc(mode_label)}</p>{quick}'
+            '<p>Enter three unsigned decimal masks between 0 and 4294967295.</p>'
+            f'<div class="fields">{"".join(numbers)}</div>'
+            '<div class="flag-tabs" role="tablist" aria-label="Flag editor">'
+            f'<button type="button" role="tab" id="{prefix}-basic-tab" '
+            f'aria-controls="{prefix}-basic" aria-selected="true">Basic</button>'
+            f'<button type="button" role="tab" id="{prefix}-advanced-tab" '
+            f'aria-controls="{prefix}-advanced" aria-selected="false" tabindex="-1">Advanced</button></div>'
+            f'<div role="tabpanel" id="{prefix}-basic" aria-labelledby="{prefix}-basic-tab">'
+            '<p>Open Advanced to edit individual bits. Start uses the current masks.</p></div>'
+            f'<div class="advanced" role="tabpanel" id="{prefix}-advanced" '
+            f'aria-labelledby="{prefix}-advanced-tab" hidden>{"".join(advanced)}</div>')
+
+
 def page_html():
     cards = []
-    present = wad_files()
-    for slot in list_slots():
-        values, maps, iwad, pwads = saved_form(slot)
+    slots = list_slots()
+    defaults = template_defaults() if slots else {}
+    for slot in slots:
         token, left, right = issue_captcha(slot["name"])
         status = slot_status(slot)
-        checks = []
-        for name in present:
-            mark = " checked" if name in pwads else ""
-            checks.append(
-                '<label><input type="checkbox" name="pwad" value="%s"%s> %s</label>'
-                % (esc(name), mark, esc(name))
-            )
-        options = ['<option value="">-</option>']
-        for name in present:
-            sel = " selected" if name == iwad else ""
-            options.append('<option value="%s"%s>%s</option>' % (esc(name), sel, esc(name)))
-        fields = []
-        for key in sorted(ALLOWED):
-            if key == "optional_wads":
-                continue
-            if key in ("password", "join_password"):
-                fields.append(f'<label>{key} <input type="password" name="{key}" autocomplete="new-password"></label>')
-            else:
-                fields.append(
-                    '<label>%s <input name="%s" value="%s"></label>'
-                    % (esc(key), esc(key), esc(values.get(key, "")))
-                )
         cards.append(CARD % (
-            esc(slot["name"]), esc(slot["name"]), slot["port"], esc(status),
+            esc(slot["name"]), esc(slot["name"]), esc(slot["hostname"]), slot["port"], esc(status),
             esc(slot["name"]), esc(slot["name"]),
+            flag_editor(slot["name"], slot_defaults(slot, defaults), saved_masks(slot, defaults)),
             left, right, esc(token),
-            esc(slot["name"]), esc(slot["hostname"]), slot["port"],
-            "".join(options), "".join(checks),
-            esc(" ".join(pwads)), esc(" ".join(maps)), "".join(fields),
         ))
     body = "\n".join(cards) or "<p>No slots. The administrator adds a file under web-cfg/slots/.</p>"
-    return PAGE % body
+    return PAGE.replace("<!-- SLOT_CARDS -->", body, 1)
 
 
 CARD = """
 <section class="slot" data-slot="%s">
   <h2>%s</h2>
-  <p>port %d · <span class="status">%s</span></p>
-  <button type="button" class="open-settings">Settings</button>
+  <p>Launcher name: %s · port %d · <span class="status">%s</span></p>
   <button type="button" class="open-console">Console</button>
   <form method="post" action="/slot/%s/stop" class="inline">
     <button type="submit">Stop</button>
   </form>
   <form method="post" action="/slot/%s/start" class="start">
+    %s
     <p class="captcha" data-captcha>
       What is %d + %d?
       <input name="captcha_answer" inputmode="numeric" required>
@@ -669,21 +658,6 @@ CARD = """
     </p>
     <button type="submit">Start</button>
   </form>
-  <dialog class="settings">
-    <form method="post" action="/slot/%s/settings">
-      <p>Launcher name <input value="%s" readonly></p>
-      <p>Port <input value="%d" readonly></p>
-      <p><label>IWAD <select name="iwad">%s</select></label>
-         or a name <input name="iwad_custom" placeholder="name.wad"></p>
-      <p>PWAD already in wads/</p>
-      <div class="pwads">%s</div>
-      <p>other PWAD names <input name="pwad_extra" value="%s"></p>
-      <p>maps <input name="addmap" value="%s"></p>
-      <div class="fields">%s</div>
-      <button type="submit">Save</button>
-      <button type="button" class="close">Close</button>
-    </form>
-  </dialog>
   <dialog class="console">
     <pre data-console></pre>
     <button type="button" class="close">Close</button>
@@ -692,22 +666,100 @@ CARD = """
 """
 
 PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>zserv slots</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zserv slots</title>
 <style>
-body { font-family: sans-serif; margin: 2rem; }
+body { font-family: sans-serif; margin: clamp(0.75rem, 4vw, 2rem); }
 .slot { border: 1px solid #ccc; padding: 1rem; margin-bottom: 1rem; max-width: 48rem; }
+.inline { display: inline; }
 .captcha { display: inline; }
-.fields label, .pwads label { display: block; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: 0.75rem; }
+.fields input { display: block; box-sizing: border-box; width: 100%; max-width: 13rem; }
+.flag-tabs { margin-block: 0.75rem; }
+.flag-tabs [aria-selected="true"] { font-weight: bold; }
+.advanced fieldset { margin-block: 0.5rem; min-inline-size: 0; }
+.flag-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 0.35rem 0.75rem; }
+.advanced small { overflow-wrap: anywhere; }
 dialog { max-width: 40rem; }
 </style></head><body>
 <h1>Slots</h1>
-%s
+<!-- SLOT_CARDS -->
 <script>
+function initializeFlags(form) {
+  var numbers = Array.from(form.querySelectorAll('[data-mask]'));
+  var boxes = Array.from(form.querySelectorAll('[data-flag]'));
+  var presets = form.querySelector('[data-preset]');
+  var tabs = Array.from(form.querySelectorAll('[role="tab"]'));
+
+  function activateTab(selected) {
+    tabs.forEach(function (tab) {
+      var active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    });
+  }
+
+  tabs.forEach(function (tab, index) {
+    tab.addEventListener('click', function () { activateTab(tab); });
+    tab.addEventListener('keydown', function (event) {
+      var next;
+      if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = tabs.length - 1;
+      else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+      else if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+      else return;
+      event.preventDefault();
+      activateTab(tabs[next]);
+      tabs[next].focus();
+    });
+  });
+
+  function sync() {
+    var masks = numbers.map(function (field) {
+      var value = Number(field.value);
+      var valid = /^[0-9]{1,10}$/.test(field.value) && value <= 4294967295;
+      field.setCustomValidity(valid ? '' : 'Enter a decimal number from 0 to 4294967295.');
+      boxes.filter(function (box) { return box.dataset.flag === field.name; }).forEach(function (box) {
+        box.disabled = !valid;
+        box.indeterminate = !valid;
+        box.checked = valid && (value & Number(box.value)) !== 0;
+      });
+      return valid ? value : null;
+    });
+    if (presets) {
+      var signature = masks.join(',');
+      presets.value = Array.from(presets.options).some(function (option) {
+        return option.value === signature;
+      }) ? signature : '';
+    }
+  }
+
+  numbers.forEach(function (field) { field.addEventListener('input', sync); });
+  boxes.forEach(function (box) {
+    box.addEventListener('change', function () {
+      var field = form.elements.namedItem(box.dataset.flag);
+      var mask = Number(field.value);
+      var bit = Number(box.value);
+      // Normalize JS signed bitwise results; change only this one bit.
+      field.value = (box.checked ? mask | bit : mask & ~bit) >>> 0;
+      sync();
+    });
+  });
+  if (presets) {
+    presets.addEventListener('change', function () {
+      if (!presets.value) return;
+      presets.value.split(',').forEach(function (value, index) { numbers[index].value = value; });
+      sync();
+    });
+  }
+  sync();
+}
+
 document.querySelectorAll('.slot').forEach(function (card) {
   var slot = card.dataset.slot;
-  card.querySelector('.open-settings').onclick = function () {
-    card.querySelector('.settings').showModal();
-  };
+  var form = card.querySelector('.start');
+  initializeFlags(form);
   card.querySelector('.open-console').onclick = function () {
     var box = card.querySelector('.console');
     box.showModal();
@@ -718,7 +770,7 @@ document.querySelectorAll('.slot').forEach(function (card) {
   card.querySelectorAll('.close').forEach(function (b) {
     b.onclick = function () { b.closest('dialog').close(); };
   });
-  card.querySelector('.start').addEventListener('submit', function () {
+  form.addEventListener('submit', function () {
     var box = card.querySelector('[data-captcha]');
     var answer = box.querySelector('input[name=captcha_answer]').value.trim();
     if (answer !== '') box.hidden = true;
@@ -757,7 +809,7 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self._send(code, self.responses.get(code, ("HTTP error",))[0], "text/plain; charset=utf-8")
 
-    def _send(self, code, body, content_type="text/html; charset=utf-8", location=None):
+    def _send(self, code, body, content_type="text/html; charset=utf-8"):
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
@@ -765,13 +817,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # Chromium suppresses the form POST Origin under no-referrer. Keep
+        # the same-origin form origin available to the CSRF check.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
                          "style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; "
                          "base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Connection", "close")
-        if location:
-            self.send_header("Location", location)
         self.end_headers()
         self.wfile.write(data)
         self.close_connection = True
@@ -846,18 +898,6 @@ class Handler(BaseHTTPRequestHandler):
         if form is None:
             return
         action = parts[2]
-        if action == "settings":
-            name = slot["name"]
-            with slot_lock(name):
-                if name in STARTING or session_running(name):
-                    self._send(409, "slot busy", "text/plain")
-                    return
-                directory, errors = assemble(slot, form)
-            if directory is None:
-                self._send(400, "invalid settings: " + ", ".join(sorted(set(errors))), "text/plain")
-            else:
-                self._send(303, "", location="/")
-            return
         if action == "stop":
             if do_stop(slot):
                 self._send(200, "stopped", "text/plain")
