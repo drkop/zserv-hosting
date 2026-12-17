@@ -85,21 +85,59 @@ checkout_root() {
     printf '%s\n' "$root"
 }
 
-# One file of the release marked latest. curl -fsSL follows the redirect to the
-# real tag, so this script does not need to know the version. -s keeps curl's
-# progress meter off; the caller prints the one line for this file.
+# A curl retry covers HTTP 429 and temporary server errors, but not a TLS
+# handshake failure (35) or an interrupted transfer (18, 52, 55, 56).
+download_release_asset() {
+    local url dest attempt rc
+    url="$1"
+    dest="$2"
+    for attempt in 1 2 3; do
+        : >"$dest" || return 1
+        if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+            --speed-limit 100 --speed-time 30 -o "$dest" "$url"; then
+            return 0
+        else
+            rc=$?
+        fi
+        case "$rc" in
+            7|18|35|52|55|56) ;; # Connection or transfer failure.
+            28) break ;; # curl already retries timeouts.
+            *) return "$rc" ;; # Includes HTTP rejection and invalid certificates.
+        esac
+        if (( attempt < 3 )); then
+            info "↻ Retrying ${url##*/} (curl exit ${rc})"
+            sleep 2
+        fi
+    done
+    if command -v wget >/dev/null 2>&1; then
+        info "↻ Trying wget for ${url##*/}"
+        : >"$dest" || return 1
+        wget -q --timeout=30 --tries=2 -O "$dest" "$url"
+    else
+        return "$rc"
+    fi
+}
+
+# Stage in the destination directory: a failed request must not leave a
+# partial file in a location a later run treats as an installed asset.
 fetch() {
     # bash 5.3.9 with set -u treats `local name="$1"` as an unbound `name` when
     # the script itself is read from a pipe (`curl | bash`). Declare, then assign.
-    local name dest url
+    local name dest url partial
     name="$1"
     dest="$2"
     url="${LATEST_BASE}/${name}"
     info "⬇️  ${name}"
-    # -s: no progress meter. The line above is the only trace of this download.
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$dest" "$url" \
-        || die "Could not download ${name} from ${url}"
-    [[ -s "$dest" ]] || die "Downloaded ${name} is empty"
+    partial="$(mktemp "${dest}.download.XXXXXX")" || return 1
+    if ! download_release_asset "$url" "$partial" || [[ ! -s "$partial" ]]; then
+        rm -f -- "$partial"
+        info "❌ Could not download a non-empty ${name} from ${url}"
+        return 1
+    fi
+    if ! mv -fT -- "$partial" "$dest"; then
+        rm -f -- "$partial"
+        return 1
+    fi
 }
 
 ensure_user_path() {
@@ -180,7 +218,7 @@ build_getwad_from_tree() {
 }
 
 install_getwad_from_release() {
-    local bundle="$1" tmp ver
+    local bundle="$1" tmp
     if [[ -n "$bundle" ]]; then
         install -m 755 "$bundle/getwad" "$GETWAD_BIN"
         install -m 644 "$bundle/getwad.ini" "${BINDIR}/getwad.ini"
@@ -188,19 +226,17 @@ install_getwad_from_release() {
         info "✅ getwad installed at ${GETWAD_BIN}"
         return
     fi
-    tmp="$(mktemp "${TMPDIR:-/tmp}/getwad.XXXXXX")"
-    fetch "getwad" "$tmp"
-    install -m 755 "$tmp" "$GETWAD_BIN"
-    rm -f -- "$tmp"
-    ver="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
-    fetch "getwad.version" "$ver"
-    tr -d '[:space:]' <"$ver" >"${BINDIR}/getwad.version"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad.XXXXXX")"
+    if ! fetch getwad "$tmp/getwad" || ! fetch getwad.version "$tmp/getwad.version" ||
+        ! fetch getwad.ini "$tmp/getwad.ini"; then
+        rm -rf -- "$tmp"
+        die "Could not download the GetWAD release files"
+    fi
+    install -m 755 "$tmp/getwad" "$GETWAD_BIN"
+    tr -d '[:space:]' <"$tmp/getwad.version" >"${BINDIR}/getwad.version"
     printf '\n' >>"${BINDIR}/getwad.version"
-    rm -f -- "$ver"
-    ver="$(mktemp "${TMPDIR:-/tmp}/getwad.ini.XXXXXX")"
-    fetch "getwad.ini" "$ver"
-    install -m 644 "$ver" "${BINDIR}/getwad.ini"
-    rm -f -- "$ver"
+    install -m 644 "$tmp/getwad.ini" "${BINDIR}/getwad.ini"
+    rm -rf -- "$tmp"
     info "✅ getwad installed at ${GETWAD_BIN}"
 }
 
@@ -220,7 +256,7 @@ place_server_sample() {
         elif [[ -n "$source" ]]; then
             cp -p -- "$source/$asset.$ext" "$dest"
         else
-            fetch "$asset.$ext" "$dest"
+            fetch "$asset.$ext" "$dest" || die "Could not install ${dest}"
         fi
     done
 }
@@ -259,8 +295,7 @@ getwad_needs_install() {
         return
     fi
     page="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 \
-        -o "$page" "${LATEST_BASE}/getwad.version"; then
+    if ! fetch getwad.version "$page"; then
         rm -f -- "$page"
         die "Could not read getwad.version from ${LATEST_BASE}/getwad.version"
     fi
@@ -313,7 +348,10 @@ install_manager() {
     fi
 
     tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
-    fetch "$MANAGER_NAME" "$tmp"
+    if ! fetch "$MANAGER_NAME" "$tmp"; then
+        rm -f -- "$tmp"
+        die "Could not download ${MANAGER_NAME} from ${LATEST_BASE}/${MANAGER_NAME}"
+    fi
     grep -q '^MANAGER_VERSION=' "$tmp" || { rm -f -- "$tmp"; die "Downloaded file is not ${MANAGER_NAME}"; }
     bash -n "$tmp" || { rm -f -- "$tmp"; die "Downloaded ${MANAGER_NAME} does not parse"; }
     if [[ -f "$target" && "$force" != "--force" ]] && ! cmp -s "$tmp" "$target"; then
@@ -358,7 +396,7 @@ install_all() {
         *) die "Unknown option: ${force} (expected --force)" ;;
     esac
 
-    for cmd in curl tar strings crontab install mkdir cp chmod; do
+    for cmd in curl tar strings crontab install mkdir cp chmod mv; do
         need_cmd "$cmd"
     done
 

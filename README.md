@@ -63,7 +63,7 @@ cd zserv-hosting
 ./src/zserv_manager_install.sh
 ```
 
-To install from a downloaded release archive, unpack it and run `./zserv_manager_install.sh` in the unpacked `zserv-hosting/` directory.
+If the connection drops while fetching release files, the installer retries and can use `wget` if it is installed. To install from a release archive instead, download `zserv-hosting-v<version>.tar.gz` from the release's **Assets**, unpack it, and run `./zserv_manager_install.sh` in the unpacked `zserv-hosting/` directory.
 
 Run the installer again to refresh the installation. It preserves your example configuration, WADs and unrelated crontab entries. It adds `~/bin` to `PATH` in `~/.profile` for new login shells. GetWAD is installed if missing or if the selected source provides a newer version. The release binary is statically linked.
 

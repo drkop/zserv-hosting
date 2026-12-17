@@ -17,7 +17,7 @@ first_start=()
 cleanup() {
     local rc=$? mode
     if (( rc != 0 )); then
-        for mode in checkout archive pipe; do
+        for mode in checkout archive pipe transport; do
             if [[ -f "$scratch/$mode.log" ]]; then tail -30 "$scratch/$mode.log" >&2; fi
         done
         if [[ -f "$scratch/home/checkout/data/logs/daemon.log" ]]; then
@@ -120,6 +120,103 @@ for mode in checkout archive pipe; do
     grep -F "$userbin/zserv_manager.sh daemon start" "$scratch/crontab" >/dev/null
     printf 'ok  %s installs core files and leaves WAD and web deployment to runtime or the operator\n' "$mode"
 done
+
+# Simulate transport failures at the curl boundary; all successful transfers
+# still use the real clients against the staged release over loopback.
+real_curl="$(command -v curl)"
+real_wget="$(command -v wget)"
+mkdir "$scratch/clients"
+cat >"$scratch/clients/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+url="${args[-1]}"
+asset="${url##*/}"
+for ((index=0; index<${#args[@]}-1; index++)); do
+    if [[ "${args[index]}" == -o ]]; then dest="${args[index+1]}"; break; fi
+done
+printf 'curl %s\n' "$asset" >>"$CLIENT_LOG"
+case "$TRANSPORT_CASE:$asset" in
+    recover:zserv_manager.sh)
+        if [[ "$(grep -cx 'curl zserv_manager.sh' "$CLIENT_LOG")" == 1 ]]; then exit 35; fi
+        ;;
+    recover:coop.rsp) exit 35 ;;
+    partial:coop.rsp) printf 'incomplete response\n' >"$dest"; exit 18 ;;
+    getwad:getwad.version)
+        # Advertise a newer version while retaining the real staged binary.
+        printf '99.0.0\n' >"$dest"
+        exit 0
+        ;;
+    getwad:getwad.ini|certificate:coop.rsp) exit 60 ;;
+    missing:coop.rsp) args[-1]="${url%/*}/not-found.rsp" ;;
+esac
+exec "$REAL_CURL" "${args[@]}"
+SH
+cat >"$scratch/clients/wget" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+url="${!#}"
+printf 'wget %s\n' "${url##*/}" >>"$CLIENT_LOG"
+[[ "$TRANSPORT_CASE" != partial ]] || exit 4
+exec "$REAL_WGET" "$@"
+SH
+chmod 755 "$scratch/clients/curl" "$scratch/clients/wget"
+
+data="$scratch/home/pipe/data"
+userbin="$scratch/home/pipe/userbin"
+client_log="$scratch/home/client.log"
+installer="$scratch/release/zserv_manager_install.sh"
+run_transport() {
+    rm -f -- "$client_log"
+    timeout 60 runuser -u "$user" -- env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin" \
+        TMPDIR="$scratch/home" LATEST_BASE="$url" PATH="$scratch/clients:$PATH" \
+        REAL_CURL="$real_curl" REAL_WGET="$real_wget" CLIENT_LOG="$client_log" TRANSPORT_CASE="$1" \
+        bash <"$installer" >>"$scratch/transport.log" 2>&1
+}
+coop_rsp="$data/cfg/coop/coop.rsp"
+rm -- "$coop_rsp"
+run_transport recover
+test "$(grep -cx 'curl zserv_manager.sh' "$client_log")" = 2
+test "$(grep -cx 'curl coop.rsp' "$client_log")" = 3
+test "$(grep -cx 'wget coop.rsp' "$client_log")" = 1
+cmp "$scratch/release/coop.rsp" "$coop_rsp"
+printf 'ok  TLS failures retry with curl and fall back to wget for a release asset\n'
+
+for failure in partial certificate missing; do
+    rm -f -- "$coop_rsp"
+    if run_transport "$failure"; then
+        printf 'Unexpected success in %s transport case\n' "$failure" >&2
+        exit 1
+    fi
+    test ! -e "$coop_rsp"
+    test -z "$(find "$scratch/home" -name '*.download.*' -print -quit)"
+    if [[ "$failure" == partial ]]; then
+        test "$(grep -cx 'curl coop.rsp' "$client_log")" = 3
+        test "$(grep -cx 'wget coop.rsp' "$client_log")" = 1
+    else
+        test "$(grep -cx 'curl coop.rsp' "$client_log")" = 1
+        test "$(grep -c '^wget ' "$client_log" || true)" = 0
+    fi
+done
+run_transport normal
+cmp "$scratch/release/coop.rsp" "$coop_rsp"
+printf 'ok  partial files are discarded, certificate errors and HTTP 404 do not trigger fallback, and reinstall recovers\n'
+
+# Use the freshly built checkout binary and a local config so replacing either
+# with the release file would be detectable even before the version changes.
+cp -- "$scratch/home/checkout/data/bin/getwad" "$scratch/installed-getwad"
+runuser -u "$user" -- cp -- "$scratch/home/checkout/data/bin/getwad" "$data/bin/getwad"
+printf '\n; operator setting\n' >>"$data/bin/getwad.ini"
+cp -- "$data/bin/getwad.ini" "$scratch/installed-getwad.ini"
+if run_transport getwad; then
+    printf 'Unexpected success in GetWAD transport case\n' >&2
+    exit 1
+fi
+cmp "$scratch/installed-getwad" "$data/bin/getwad"
+cmp "$scratch/installed-getwad.ini" "$data/bin/getwad.ini"
+cmp "$scratch/release/getwad.version" "$data/bin/getwad.version"
+test -z "$(find "$scratch/home" -maxdepth 1 -name 'getwad.*' -print -quit)"
+printf 'ok  failed GetWAD asset download leaves the installed set intact\n'
 
 data="$scratch/home/checkout/data"
 userbin="$scratch/home/checkout/userbin"
