@@ -14,6 +14,7 @@ docker exec zserv-deb13 bash -c '
   mkdir "$build/static"
   make -C "$build/static" -f /src/src/getwad/Makefile static
   python3 /src/tests/release_layout_test.py "$build/static/getwad"
+  python3 /src/tests/release_update_test.py "$build/static/getwad"
   bash /src/tests/install_modes_test.sh "$build/static/getwad"
 '
 ```
@@ -28,4 +29,6 @@ docker exec -e PYTHONDONTWRITEBYTECODE=1 zserv-deb13 python3 /src/tests/zserv_we
 
 This opens the slot page locally and exercises the visible mask fields, grouped Advanced checkboxes, presets and the Start form in the real browser.
 
-The installer check needs root and `wget` in the sandbox. It creates and removes a disposable user and crontab, serves the release assets over loopback, and downloads the current ZDaemon server binary once. The archive and pipe cases use that freshly provisioned engine in separate installation trees. The pipe case also injects transfer failures to exercise retries, the `wget` fallback, and incomplete-download cleanup. The checkout case skips IWAD downloads while the samples are disabled, then enables `coop`, verifies that the manager fetched FreeDoom 0.12.1 using its shipped settings, and checks that ZDaemon loads MAP01. It exercises both marker commands for one server and `--all`.
+The update check serves a locally packaged release and records every request. It checks tag pinning, API quota handling, hash-based selection, backups and rejection of damaged assets before replacement.
+
+The installer check needs root in the sandbox. It creates and removes a disposable user and crontab, serves the release assets over loopback, and downloads the current ZDaemon server binary once. The archive and pipe cases use that freshly provisioned engine in separate installation trees. The pipe case injects transfer failures to exercise curl retries, hash checks and incomplete-download cleanup. The checkout case skips IWAD downloads while the samples are disabled, then enables `coop`, verifies that the manager fetched FreeDoom 0.12.1 using its shipped settings, and checks that ZDaemon loads MAP01. It compares `status` and `daemon status` at daemon startup, during WAD fetching and after automatic and requested launches. It checks that self-update restarts the daemon while the game process stays up, then exercises both marker commands for one server and `--all`.

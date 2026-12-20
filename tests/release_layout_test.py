@@ -45,8 +45,16 @@ def main(binary):
         names = {path.name for path in output.iterdir()}
         require(names == set(sources) | {archive_name, "SHA256SUMS"},
                 "the release contains only the core allow-list")
+        manager = sources["zserv_manager.sh"].read_bytes()
+        helpers = re.search(rb"^# BEGIN release helpers\n.*?^# END release helpers$", manager, re.M | re.S)[0]
         for name, source in sources.items():
-            require((output / name).read_bytes() == source.read_bytes(), f"{name} matches its source")
+            expected = source.read_bytes()
+            if name == "zserv_manager_install.sh":
+                expected = expected.replace(b'RELEASE_TAG=""', f'RELEASE_TAG="{tag}"'.encode(), 1)
+                expected = expected.replace(b'# RELEASE_HELPERS\n', b'# RELEASE_HELPERS\n' + helpers + b'\n', 1)
+                require(expected.count(f'RELEASE_TAG="{tag}"'.encode()) == 1,
+                        "installer is pinned to the manager tag")
+            require((output / name).read_bytes() == expected, f"{name} matches its source")
         checksum_lines = (output / "SHA256SUMS").read_text().splitlines()
         checksums = dict(line.split("  ", 1)[::-1] for line in checksum_lines)
         require(set(checksums) == names - {"SHA256SUMS"}, "checksums cover every release asset")
@@ -54,10 +62,14 @@ def main(binary):
             require(hashlib.sha256((output / name).read_bytes()).hexdigest() == digest, f"checksum matches {name}")
         with tarfile.open(output / archive_name) as archive:
             members = [member for member in archive.getmembers() if not member.isdir()]
-            require({member.name for member in members} == {f"zserv-hosting/{name}" for name in sources},
+            require({member.name for member in members} == {f"zserv-hosting/{name}" for name in (*sources, "SHA256SUMS")},
                     "the archive has the same core assets, including coop, and omits WADs, web files and tests")
             for member in members:
                 name = Path(member.name).name
+                if name == "SHA256SUMS":
+                    require(archive.extractfile(member).read().decode().splitlines() == checksum_lines[:-1],
+                            "the archive contains checksums for its unpacked files")
+                    continue
                 require(member.isfile() and archive.extractfile(member).read() == (output / name).read_bytes(),
                         f"archive asset matches {name}")
                 if name.endswith(".sh") or name == "getwad":

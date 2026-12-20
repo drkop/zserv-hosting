@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.31"
+MANAGER_VERSION="1.1.33"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -85,6 +85,9 @@ INSTALLER_NAME="zserv_manager_install.sh"
 # the daemon still has open.
 CLEANUP_DIRS=()
 CLEANUP_FILES=()
+# A client update has its own temporary directory. A concurrent daemon stop
+# must not remove it through the daemon's shared cleanup list.
+RELEASE_STAGE=""
 
 cleanup_list_file() {
     printf '%s\n' "${RUNDIR}/cleanup"
@@ -131,53 +134,6 @@ cleanup_forget_dir() {
     cleanup_persist_drop "$drop"
 }
 
-# GitHub's anonymous API allows 60 requests an hour per IP. A shared address
-# spends that quickly and answers HTTP 403 with a JSON body that says
-# "rate limit exceeded". curl -f throws that body away and prints only
-# "The requested URL returned error: 403". --retry does not retry 403, and
-# --retry-on-http is not in the curl this runs on (8.14), so the retry is a
-# loop here. The body of the last answer is kept for the error line.
-CURL_GH_API=(
-    -sS -L --speed-limit 100 --speed-time 30
-    -H "Accept: application/vnd.github+json"
-    -H "User-Agent: zserv-hosting"
-)
-
-# Fetch a GitHub API URL into $1. Succeeds only on HTTP 2xx. A 403 or 429 is
-# tried again, three more times, a second apart. curl's own --retry skips 403,
-# so the attempts are counted here and curl is not also told to retry.
-# --fail-with-body keeps the JSON of the last answer. -w is captured, not
-# written into the body, because -o takes the body.
-github_api_get() {
-    local dest="$1" url="$2" code="" try
-    for try in 1 2 3 4; do
-        code="$(curl "${CURL_GH_API[@]}" --fail-with-body -o "$dest" \
-            -w "%{http_code}" "$url" || true)"
-        [[ "$code" =~ ^2[0-9][0-9]$ ]] && return 0
-        case "$code" in
-            403|429|500|502|503|504)
-                (( try < 4 )) && sleep 1
-                ;;
-            *) return 1 ;;
-        esac
-    done
-    return 1
-}
-
-# First line of a GitHub error JSON, or the whole body when it is not JSON.
-# Empty when the file is missing. Used after a failed API fetch.
-github_error_text() {
-    local page="$1" msg=""
-    [[ -s "$page" ]] || return 0
-    msg="$(grep -m1 -Eo '"message"[[:space:]]*:[[:space:]]*"[^"]*"' "$page" \
-        | sed -E 's/.*"message"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/')"
-    if [[ -n "$msg" ]]; then
-        printf '%s\n' "$msg"
-    else
-        tr '\n' ' ' <"$page" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
-    fi
-}
-
 cleanup_forget_file() {
     local drop="$1" kept=() file
     for file in "${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}"; do
@@ -202,6 +158,10 @@ cleanup_remove_path() {
 
 cleanup_run() {
     local item
+    if [[ -n "$RELEASE_STAGE" ]]; then
+        cleanup_remove_path "$RELEASE_STAGE"
+        RELEASE_STAGE=""
+    fi
     for item in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
         cleanup_remove_path "$item"
         cleanup_persist_drop "$item"
@@ -671,20 +631,20 @@ run_server() {
     set_server_state "$name" "⏳ downloading wads"
     set_activity "Downloading wads for ${name}"
     ensure_wads_for "$name" || true
+    # End WAD progress here for both watchdog and requested starts. From
+    # this point on the server's own row describes the launch or failure.
+    clear_activity
     # A disable can arrive while a download is in progress.
     if ! server_enabled "$name"; then
         clear_server_state "$name"
-        set_activity ""
         return 1
     fi
     if ! required_wads_ready "$name"; then
         set_server_state "$name" "🔴 wads not found"
-        set_activity ""
         log "❌ ${name} was not started. -iwad, -file and optional_wads are not all in ${WADDIR}."
         return 1
     fi
     set_server_state "$name" "⏳ starting"
-    set_activity "Starting ${name}"
     require_server_port "$name"
 
     mkdir -p "${CFGDIR}/${name}/log"
@@ -908,6 +868,9 @@ status_servers() {
 DAEMON_SOCK="${RUNDIR}/manager.sock"
 DAEMON_PID="${RUNDIR}/manager.pid"
 DAEMON_LOG="${LOGDIR}/daemon.log"
+# Only the daemon and its subshells publish progress. A separate
+# manager invocation can inherit an open fd 3 without being the daemon.
+DAEMON_WRITER=0
 # What the daemon is doing right now, one line. status reads it. Empty means idle.
 DAEMON_ACTIVITY="${RUNDIR}/activity"
 # One line per server, written only by the daemon. status prints it next to the name.
@@ -933,12 +896,10 @@ daemon_log() {
     fi
 }
 
-# The line status shows while a start or restart is still working. Written
-# only from the daemon. A shell command does not touch it: status would then
-# report work this process is not doing. Empty text clears the line.
+# WAD progress above the server list. Empty text clears the line.
 set_activity() {
     local text="$*"
-    [[ -e /dev/fd/3 ]] || return 0
+    (( DAEMON_WRITER )) || return 0
     mkdir -p "$RUNDIR"
     if [[ -z "$text" ]]; then
         : >"$DAEMON_ACTIVITY"
@@ -954,8 +915,8 @@ clear_activity() {
 # One line in run/states: "<name><TAB><text>". Rewritten as a whole so a
 # half-written line is never what status reads. Only the daemon writes it.
 set_server_state() {
-    local name="$1" text="$2" tmp line cur=""
-    [[ -e /dev/fd/3 ]] || return 0
+    local name="$1" text="$2" tmp line
+    (( DAEMON_WRITER )) || return 0
     mkdir -p "$RUNDIR"
     tmp="$(mktemp "${RUNDIR}/states.XXXXXX")"
     if [[ -f "$DAEMON_STATES" ]]; then
@@ -978,7 +939,7 @@ clear_server_state() {
 server_state_of() {
     local name="$1" line
     [[ -f "$DAEMON_STATES" ]] || return 0
-    daemon_pid_alive || return 0
+    daemon_present || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" == "$name"$'\t'* ]] || continue
         printf '%s\n' "${line#*$'\t'}"
@@ -986,10 +947,6 @@ server_state_of() {
     done <"$DAEMON_STATES"
 }
 
-# What status prints. A file left by a dead daemon is not current work.
-# Do not ask the socket: during a wad download it is busy, and a noop would
-# wait out DAEMON_REPLY_TIMEOUT and then report the daemon as down. The pid
-# file and a live process are enough. A stale pid with no process is not.
 # True when this pid is a live process, not a zombie and not gone.
 pid_is_alive() {
     local pid="$1" state=""
@@ -999,15 +956,16 @@ pid_is_alive() {
     [[ -n "$state" && "$state" != "Z" ]]
 }
 
+# A status snapshot must not wait for noop: the daemon handles requests,
+# downloads and session launches serially. Use the same check as daemon start.
+daemon_present() {
+    [[ -S "$DAEMON_SOCK" ]] && daemon_pid_alive
+}
+
 activity_line() {
-    local text="" pid=""
+    local text=""
     [[ -s "$DAEMON_ACTIVITY" ]] || return 0
-    # A leftover socket is not a running daemon. Skip the noop request: the
-    # socket is busy for the whole download, and that request would wait.
-    [[ -S "$DAEMON_SOCK" ]] || return 0
-    [[ -f "$DAEMON_PID" ]] || return 0
-    pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
-    pid_is_alive "$pid" || return 0
+    daemon_present || return 0
     text="$(head -n 1 "$DAEMON_ACTIVITY" 2>/dev/null || true)"
     text="${text//$'\r'/}"
     [[ -n "$text" ]] || return 0
@@ -1232,13 +1190,11 @@ start_enabled() {
         set_server_state "$name" "⚪ waiting"
     done < <(list_server_names)
     for name in "${queue[@]+"${queue[@]}"}"; do
-        set_activity "Working on ${name}"
         # A missing wad fails this name only. The next name is still started.
         if ! reconcile_one "$name" "$force"; then
             rc=1
         fi
     done
-    clear_activity
     return "$rc"
 }
 
@@ -1332,18 +1288,13 @@ daemon_apply() {
             fi
             # Answer first. Downloading a missing wad can take longer than the
             # client waits, and the socket would look dead. fd 6 is the reply
-            # fifo; stdout of the work that follows is the daemon log. The
-            # activity file is what status reads until this work finishes.
+            # fifo; stdout of the work that follows is the daemon log.
             if [[ "$arg" == "--all" ]]; then
-                set_activity "Fetching wads and starting"
                 reply_now "0|Fetching wads and starting"
                 capture start_enabled || true
             else
-                set_activity "Fetching wads for ${arg}"
                 reply_now "0|Fetching wads for ${arg}"
                 capture reconcile_one "$arg" || true
-                # One name. The line for it is done, whether it started or not.
-                clear_activity
             fi
             return 0
             ;;
@@ -1379,7 +1330,6 @@ daemon_apply() {
                     clear_stopped "$name"
                 done < <(list_server_names)
                 # Same as start --all, and a server that is already up is restarted.
-                set_activity "Fetching wads and restarting"
                 reply_now "0|Fetching wads and restarting"
                 capture start_enabled force || true
                 return 0
@@ -1389,10 +1339,8 @@ daemon_apply() {
                     return 0
                 }
                 clear_stopped "$arg"
-                set_activity "Fetching wads for ${arg}"
                 reply_now "0|Fetching wads for ${arg}"
                 capture reconcile_one "$arg" force || true
-                clear_activity
                 return 0
             fi
             ;;
@@ -1432,6 +1380,9 @@ daemon_main() {
         export DAEMON_LEADER=1
         exec setsid "$0" daemon run
     fi
+    # Discard progress left by an interrupted daemon before publishing our PID.
+    DAEMON_WRITER=1
+    clear_activity
     printf '%s\n' "$BASHPID" >"$DAEMON_PID"
     clean_wad_downloads || true
     daemon_log "daemon pid ${BASHPID} listening (${SESSION_TYPE})"
@@ -1578,7 +1529,7 @@ daemon_start() {
     # up within a few ticks. Do not wait for noop: the first reconcile may
     # already be downloading a wad, and that request would sit until it ends.
     for i in $(seq 1 80); do
-        if [[ -S "$DAEMON_SOCK" ]] && daemon_pid_alive; then
+        if daemon_present; then
             [[ "$quiet" == "quiet" ]] || info "✅ Daemon is running"
             return 0
         fi
@@ -1659,7 +1610,7 @@ show() {
 
 daemon_status() {
     local pid=""
-    if daemon_is_running; then
+    if daemon_present; then
         [[ -f "$DAEMON_PID" ]] && pid="$(tr -d '[:space:]' <"$DAEMON_PID" 2>/dev/null || true)"
         show "🟢 Daemon running${pid:+ (pid ${pid})}"
     else
@@ -1708,7 +1659,7 @@ rotate_logs() {
 latest_zserv_url() {
     local page url
     page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$page" "$ZSERV_DOWNLOADS_URL"; then
+    if ! release_download "$ZSERV_DOWNLOADS_URL" "$page"; then
         rm -f -- "$page"
         return 1
     fi
@@ -1756,8 +1707,7 @@ update_zserv() {
 
     archive="${tmpdir}/zserv.tgz"
     debug "⬇️  zserv"
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$archive" "$url" \
-        || die "Download failed: ${url}"
+    release_download "$url" "$archive" || die "Download failed: ${url}"
     mkdir -p "${tmpdir}/unpacked"
     tar -xzf "$archive" -C "${tmpdir}/unpacked" --strip-components=1 \
         || die "Archive is not a valid gzip tar file"
@@ -2458,88 +2408,151 @@ fetch_server_wads() {
     print_wad_summary "$name"
 }
 
-installed_getwad_version() {
-    local stamp="${BINDIR}/getwad.version"
-    [[ -f "$stamp" ]] || return 1
-    tr -d '[:space:]' <"$stamp"
+# BEGIN release helpers
+# This block is also embedded in the published installer. Neither command
+# needs a second shell script at runtime. Only callers choose the tag.
+release_download() {
+    local url="$1" dest="$2" attempt rc
+    shift 2
+    for attempt in 1 2 3; do
+        : >"$dest" || return 1
+        if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+            --speed-limit 100 --speed-time 30 "$@" -o "$dest" "$url"; then
+            [[ -s "$dest" ]] || return 1
+            return 0
+        else
+            rc=$?
+        fi
+        # curl handles timeouts and transient HTTP errors itself, but not
+        # a TLS handshake failure (35) or a transfer interrupted in transit.
+        case "$rc" in
+            7|18|35|52|55|56) ;;
+            *) return "$rc" ;;
+        esac
+        if (( attempt < 3 )); then
+            info "↻ Retrying ${url##*/} (curl exit ${rc})"
+            sleep 2
+        fi
+    done
+    return "$rc"
 }
 
-# getwad.version from the release GitHub currently marks latest.
-# Prints "<tag> <version>". The tag is a real v* name, never the word latest:
-# download URLs do not expand that alias. The version file is fetched by that
-# tag, so the JSON field order does not matter.
-latest_getwad_release() {
-    local page tag ver url
-    need_cmd curl
-    page="$(mktemp)"
-    if ! github_api_get "$page" "${GETWAD_API}/latest"; then
-        info "❌ GitHub API ${GETWAD_API}/latest: $(github_error_text "$page")"
-        rm -f -- "$page"
-        return 1
-    fi
-    tag="$(grep -m1 -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' "$page" \
-        | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
-    rm -f -- "$page"
-    [[ "$tag" =~ ^v[0-9]+([.][0-9]+)*$ ]] || return 1
-    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad.version"
-    page="$(mktemp)"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$page" "$url"; then
-        rm -f -- "$page"
-        return 1
-    fi
-    ver="$(tr -d '[:space:]' <"$page")"
-    rm -f -- "$page"
-    [[ "$ver" =~ ^[0-9]+([.][0-9]+)*$ ]] || return 1
-    printf '%s %s\n' "$tag" "$ver"
+release_hash() {
+    sha256sum <"$1" | awk '{print $1}'
 }
+
+# Read hashes as data, never as filenames to open. Only callers supply the
+# asset and destination paths. Duplicate entries make the manifest ambiguous.
+declare -A RELEASE_HASH=()
+release_manifest() {
+    local sums="$RELEASE_STAGE/SHA256SUMS" line asset digest
+    [[ "$RELEASE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "Invalid release tag: $RELEASE_TAG"
+    RELEASE_BASE="${GETWAD_DOWNLOAD_BASE%/}/$RELEASE_TAG"
+    if [[ -n "$RELEASE_BUNDLE" ]]; then
+        sums="$RELEASE_BUNDLE/SHA256SUMS"
+        [[ -s "$sums" ]] || die "Missing $sums"
+    elif [[ ! -f "$sums" ]]; then
+        release_download "$RELEASE_BASE/SHA256SUMS" "$sums" || die "Could not fetch $RELEASE_BASE/SHA256SUMS"
+    fi
+    RELEASE_HASH=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^([0-9a-f]{64})[[:blank:]][[:blank:]]([a-zA-Z0-9][a-zA-Z0-9._-]*)$ ]] ||
+            die "Invalid SHA256SUMS for $RELEASE_TAG"
+        digest="${BASH_REMATCH[1]}"
+        asset="${BASH_REMATCH[2]}"
+        [[ -z "${RELEASE_HASH[$asset]:-}" ]] || die "Duplicate checksum for $asset"
+        if [[ "$asset" == zserv-hosting-*.tar.gz && "$asset" != "zserv-hosting-$RELEASE_TAG.tar.gz" ]]; then
+            die "Archive $asset does not belong to $RELEASE_TAG"
+        fi
+        RELEASE_HASH[$asset]="$digest"
+    done <"$sums"
+    for asset in "$@"; do
+        [[ -n "${RELEASE_HASH[$asset]:-}" ]] || die "Missing SHA256SUMS entry for $asset"
+    done
+}
+
+# The staging directory holds only changed files. Validate every download
+# before publishing any of them, including when a version number is unchanged.
+stage_asset() {
+    local asset="$1" target="$2" file="$RELEASE_STAGE/$1" expected="${RELEASE_HASH[$1]}"
+    if [[ -f "$target" && -s "$target" && "$(release_hash "$target")" == "$expected" ]]; then
+        return 0
+    fi
+    if [[ -n "$RELEASE_BUNDLE" ]]; then
+        cp -- "$RELEASE_BUNDLE/$asset" "$file" || die "Missing release file: $asset"
+    else
+        info "⬇️  $asset ($RELEASE_TAG)"
+        release_download "$RELEASE_BASE/$asset" "$file" || die "Download failed: $RELEASE_BASE/$asset"
+    fi
+    [[ -s "$file" && "$(release_hash "$file")" == "$expected" ]] || die "SHA256 mismatch: $asset ($RELEASE_TAG)"
+}
+
+# Use a sibling temporary file even when TMPDIR is on another filesystem.
+publish_asset() {
+    local asset="$1" target="$2" mode="$3" tmp
+    if [[ ! -f "$RELEASE_STAGE/$asset" ]]; then
+        if [[ "$mode" == 755 && ! -x "$target" ]]; then chmod 755 -- "$target"; fi
+        return 0
+    fi
+    tmp="$(mktemp "${target}.new.XXXXXX")" || die "Cannot stage $target"
+    if ! install -m "$mode" -- "$RELEASE_STAGE/$asset" "$tmp" || ! mv -fT -- "$tmp" "$target"; then
+        rm -f -- "$tmp"
+        die "Cannot install $target"
+    fi
+    info "✅ Installed $target"
+}
+
+stage_manager() {
+    local target="$1" script got
+    stage_asset "$MANAGER_NAME" "$target"
+    script="$RELEASE_STAGE/$MANAGER_NAME"
+    [[ -f "$script" ]] || script="$target"
+    got="$(manager_version_of "$script" || true)"
+    [[ "$got" == "${RELEASE_TAG#v}" ]] || die "Manager version ${got:-missing} does not match $RELEASE_TAG"
+    bash -n "$script" || die "Invalid manager script: $script"
+}
+
+stage_getwad() {
+    local stamp="$BINDIR/getwad.version" ini="$BINDIR/getwad.ini" have="" offered
+    local baseline="$BINDIR/.getwad.ini.sha256" saved="" actual="" expected="${RELEASE_HASH[getwad.ini]}"
+    [[ ! -f "$stamp" ]] || have="$(cat "$stamp")"
+    stage_asset getwad.version "$stamp"
+    offered="$have"
+    [[ ! -f "$RELEASE_STAGE/getwad.version" ]] || offered="$(cat "$RELEASE_STAGE/getwad.version")"
+    [[ "$offered" =~ ^[0-9]+([.][0-9]+)*$ ]] || die "Invalid getwad.version for $RELEASE_TAG"
+    if [[ -x "$GETWAD_BIN" && "$have" =~ ^[0-9]+([.][0-9]+)*$ ]] && version_gt "$have" "$offered"; then
+        info "Keeping newer GetWAD $have"
+        rm -f -- "$RELEASE_STAGE/getwad.version"
+        return 0
+    fi
+    stage_asset getwad "$GETWAD_BIN"
+    # GetWAD itself rewrites the search list. Replace only a known stock ini.
+    [[ ! -s "$ini" ]] || actual="$(release_hash "$ini")"
+    [[ ! -f "$baseline" ]] || saved="$(cat "$baseline")"
+    if [[ -L "$ini" || ( -n "$actual" && "$actual" != "$expected" && "$actual" != "$saved" ) ]]; then
+        info "Keeping local settings in $ini"
+    else
+        stage_asset getwad.ini "$ini"
+        if [[ "$saved" != "$expected" ]]; then
+            printf '%s\n' "$expected" >"$RELEASE_STAGE/.getwad.ini.sha256"
+        fi
+    fi
+}
+
+publish_getwad() {
+    mkdir -p -- "$BINDIR"
+    publish_asset getwad "$GETWAD_BIN" 755
+    publish_asset getwad.ini "$BINDIR/getwad.ini" 644
+    publish_asset .getwad.ini.sha256 "$BINDIR/.getwad.ini.sha256" 600
+    publish_asset getwad.version "$BINDIR/getwad.version" 644
+}
+# END release helpers
 
 version_gt() {
     local winner
     winner="$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)"
     [[ "$winner" == "$1" && "$1" != "$2" ]]
 }
-
-update_getwad() {
-    local current="" tag="" latest="" pair tmp url
-    mkdir -p "$BINDIR"
-    need_cmd curl
-    current="$(installed_getwad_version || true)"
-    debug "🔄 Looking up the latest getwad release..."
-    pair="$(latest_getwad_release)" || die "Could not read getwad releases from ${GETWAD_API}/latest"
-    tag="${pair%% *}"
-    latest="${pair#* }"
-    if [[ -n "$current" && -x "$GETWAD_BIN" ]] && ! version_gt "$latest" "$current"; then
-        debug "✅ getwad is already up to date (${current})"
-        return 0
-    fi
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad-release.XXXXXX")"
-    cleanup_register_dir "$tmp"
-    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad"
-    debug "⬇️  getwad ${latest} (${tag})"
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad" "$url" \
-        || die "Download failed: ${url}"
-    [[ -s "${tmp}/getwad" ]] || die "Downloaded getwad is empty"
-    url="${GETWAD_DOWNLOAD_BASE}/${tag}/getwad.ini"
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "${tmp}/getwad.ini" "$url" \
-        || die "Download failed: ${url}"
-    [[ -s "${tmp}/getwad.ini" ]] || die "Downloaded getwad.ini is empty"
-    install -m 755 "${tmp}/getwad" "$GETWAD_BIN"
-    install -m 644 "${tmp}/getwad.ini" "${BINDIR}/getwad.ini"
-    printf '%s\n' "$latest" >"${BINDIR}/getwad.version"
-    if [[ -n "$current" ]]; then
-        info "✅ getwad updated ${current} → ${latest}"
-    else
-        info "✅ getwad ${latest} installed at ${GETWAD_BIN}"
-    fi
-}
-
-# ---------------------------------------------------------------------------
-# Self-update
-#
-# Installation lives in zserv_manager_install.sh. This file only replaces an
-# already installed copy, and only after GitHub says the release marked latest
-# is newer than MANAGER_VERSION. The download goes to a temp file first.
-# ---------------------------------------------------------------------------
 
 manager_version_of() {
     local file="$1" found=""
@@ -2549,60 +2562,62 @@ manager_version_of() {
     printf '%s\n' "$found"
 }
 
-# Tag of the newest project release (v1.2.3), not a getwad-v* release.
+# Resolve one release per command. If the anonymous API quota is exhausted,
+# the archive entry in the public manifest identifies that same snapshot.
 latest_manager_tag() {
-    local page tag
-    need_cmd curl
-    page="$(mktemp)"
-    if ! github_api_get "$page" "${GETWAD_API}/latest"; then
-        info "❌ GitHub API ${GETWAD_API}/latest: $(github_error_text "$page")"
-        rm -f -- "$page"
+    local page="$RELEASE_STAGE/latest.json" sums="$RELEASE_STAGE/SHA256SUMS" code tag
+    if code="$(release_download "$GETWAD_API/latest" "$page" -w '%{http_code}' \
+        -H 'Accept: application/vnd.github+json' -H 'User-Agent: zserv-hosting')"; then
+        tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' <"$page")" || return 1
+    elif [[ "${code: -3}" == 403 || "${code: -3}" == 429 ]]; then
+        # A previous TLS retry can have emitted a 000 before the last code.
+        info "GitHub API returned ${code: -3}; resolving the release from SHA256SUMS"
+        release_download "${LATEST_BASE%/}/SHA256SUMS" "$sums" || return 1
+        tag="$(sed -nE 's/^[0-9a-f]{64}  zserv-hosting-(v[0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/\1/p' "$sums")"
+    else
         return 1
     fi
-    tag="$(grep -m1 -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"' "$page" \
-        | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
-    rm -f -- "$page"
-    [[ "$tag" =~ ^v[0-9]+([.][0-9]+)*$ ]] || return 1
+    [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || return 1
     printf '%s\n' "$tag"
 }
 
-# Replace the installed script when the release marked latest is newer.
-# The version is checked against GitHub before anything is downloaded. The new
-# script lands in a temp file, is checked, and only then replaces ~/bin.
-# Servers are left running: the manager is not the process they execute.
-# The daemon is restarted only when the installed version actually changes.
-update_self() {
-    local target current="" tag="" remote="" tmp got=""
+update_release() {
+    local action="$1" target current="" version update_manager=0 update_wad=0
+    local RELEASE_TAG RELEASE_BUNDLE="" RELEASE_BASE
+    local -a required=()
+    need_cmd sha256sum
     target="$(manager_path)"
-    [[ -f "$target" ]] || die "No installed script at ${target}. Run the installer first."
-    current="$(manager_version_of "$target" || true)"
-    [[ -n "$current" ]] || die "Installed script has no MANAGER_VERSION"
-    debug "🔄 Looking up the latest manager release..."
-    tag="$(latest_manager_tag)" || die "Could not read the latest release from ${GETWAD_API}/latest"
-    if ! version_gt "${tag#v}" "$current"; then
-        debug "✅ zserv_manager.sh is already up to date (${current})"
-        return 0
+    if [[ "$action" != update-getwad ]]; then
+        [[ -f "$target" ]] || die "No installed script at $target. Run the installer first."
+        current="$(manager_version_of "$target" || true)"
+        [[ "$current" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "Invalid installed MANAGER_VERSION"
     fi
-    tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
-    cleanup_register_file "$tmp"
-    remote="${LATEST_BASE}/${MANAGER_NAME}"
-    debug "⬇️  ${MANAGER_NAME} (${tag})"
-    curl -fsSL --retry 3 --retry-delay 2 --speed-limit 100 --speed-time 30 -o "$tmp" "$remote" \
-        || { rm -f -- "$tmp"; die "Could not download ${remote}"; }
-    got="$(manager_version_of "$tmp" || true)"
-    [[ "$got" == "${tag#v}" ]] \
-        || { rm -f -- "$tmp"; die "Downloaded script is ${got:-empty}, not ${tag#v}"; }
-    bash -n "$tmp" || { rm -f -- "$tmp"; die "Downloaded script does not parse"; }
-    if [[ "$got" == "$current" ]]; then
-        rm -f -- "$tmp"
-        debug "✅ zserv_manager.sh is already up to date (${current})"
-        return 0
+    RELEASE_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/zserv-release.XXXXXX")"
+    RELEASE_TAG="$(latest_manager_tag)" || die "Could not determine the latest release from $GETWAD_API/latest"
+    version="${RELEASE_TAG#v}"
+    if [[ -n "$current" ]] && ! version_gt "$current" "$version"; then
+        update_manager=1
+        required+=("$MANAGER_NAME")
     fi
-    cp -p -- "$target" "${target}.${current}"
-    install -m 755 "$tmp" "$target"
-    rm -f -- "$tmp"
-    info "✅ zserv_manager.sh updated ${current} → ${got} (previous copy kept as ${MANAGER_NAME}.${current})"
-    restart_daemon_after_update "$current" "$got"
+    if [[ "$action" != update-self ]]; then
+        update_wad=1
+        required+=(getwad.version getwad getwad.ini)
+    fi
+    (( ${#required[@]} )) || return 0
+    release_manifest "${required[@]}"
+    if (( update_manager )); then stage_manager "$target"; fi
+    if (( update_wad )); then stage_getwad; fi
+
+    # No live files change until all selected downloads have passed validation.
+    if [[ -f "$RELEASE_STAGE/$MANAGER_NAME" ]]; then
+        cp -p -- "$target" "$target.$current"
+        info "Manager $current → $version (backup: $target.$current)"
+    fi
+    if (( update_wad )); then publish_getwad; fi
+    if (( update_manager )); then
+        publish_asset "$MANAGER_NAME" "$target" 755
+        restart_daemon_after_update "$target" "$current" "$version"
+    fi
 }
 
 # Stop the running daemon and start the script just installed. No-op when the
@@ -2611,7 +2626,7 @@ update_self() {
 # The version check is the caller's. This only restarts a process that is up,
 # including one that is busy downloading and does not answer the socket.
 restart_daemon_after_update() {
-    local previous="$1" now="$2"
+    local target="$1" previous="$2" now="$3"
     [[ -n "$previous" && -n "$now" && "$previous" != "$now" ]] || return 0
     if ! daemon_pid_alive && ! daemon_is_running; then
         return 0
@@ -2621,7 +2636,7 @@ restart_daemon_after_update() {
     # script, and $0 may not be the file just installed. Stop it, then start
     # the installed path, which is the new version.
     daemon_stop || return 1
-    daemon_start || return 1
+    "$target" daemon start
 }
 
 # ---------------------------------------------------------------------------
@@ -2708,20 +2723,20 @@ web_status() {
 }
 
 web_console() {
-    local name="$1" raw="" hard=""
+    local name="$1" pane_text="" hard=""
     web_slot_dir "$name" >/dev/null || return 1
     case "$SESSION_TYPE" in
         screen)
             hard="${WEBDIR}/${name}/hardcopy"
             screen -S "$name" -X hardcopy -h "$hard" >/dev/null 2>&1 || true
-            [[ -f "$hard" ]] && raw="$(cat "$hard")"
+            [[ -f "$hard" ]] && pane_text="$(cat "$hard")"
             rm -f -- "$hard"
             ;;
         tmux)
-            raw="$(tmux capture-pane -p -t "=$name" -S -200 2>/dev/null || true)"
+            pane_text="$(tmux capture-pane -p -t "=$name" -S -200 2>/dev/null || true)"
             ;;
     esac
-    printf '%s\n' "$raw"
+    printf '%s\n' "$pane_text"
 }
 
 # zserv_web.py next to this script, or the installed copy under USERBIN.
@@ -2805,6 +2820,7 @@ print_help() {
     local hint
     hint="$(manager_path)"
     cat <<EOF
+zserv-hosting $MANAGER_VERSION
 Usage: ${MANAGER_NAME} <command> [options]
 
 This script does not install itself. First install is:
@@ -2828,10 +2844,10 @@ Commands:
   status              Show each server directory and its session state
                       A start still fetching wads prints that line first
   update              Update the manager, zserv, and getwad
-  update-self         Ask GitHub if the release marked latest is newer, then replace this script via a temp file
+  update-self         Check and refresh the installed manager against the latest release SHA256SUMS
                       Restarts the daemon when the installed version changes
   update-zserv        Download the latest linux26 zserv and replace it if newer
-  update-getwad       Download the getwad shipped in the latest manager release when its version is newer
+  update-getwad       Fetch changed GetWAD files from the latest manager release
   getwads --all       Download missing wads for every server. Skip files already present. One failure does not stop the rest. Prints what to copy by hand
   getwads <name>      Same, for one server, then return
   rotate              Copytruncate logs, gzip the copies, drop archives older than 30 days
@@ -2960,16 +2976,9 @@ main() {
             ensure_daemon_and_request restart "$2"
             ;;
         status) status_servers ;;
-        update)
-            local failed=0
-            update_self || failed=1
-            update_zserv || failed=1
-            update_getwad || failed=1
-            return "$failed"
-            ;;
-        update-self) update_self ;;
+        update) update_release update; update_zserv ;;
+        update-self|update-getwad) update_release "$cmd" ;;
         update-zserv) update_zserv ;;
-        update-getwad) update_getwad ;;
         getwads)
             if [[ "${2:-}" == "--all" && -z "${3:-}" ]]; then
                 local name failed=0

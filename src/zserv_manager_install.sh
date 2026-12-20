@@ -15,19 +15,16 @@
 # A checkout uses src/ and templates/; an unpacked release has flat assets
 # beside this script. A piped copy fetches the individual release assets.
 #
-# GitHub's "latest" is a flag, not a tag. releases/latest/download/<file>
-# follows it. releases/download/latest/<file> is a 404 and is not used.
+# Packaging stamps the release tag and embeds the manager's release helpers.
+# A saved installer therefore keeps using the same set of assets.
 #
 # zserv itself is not in the release. After the manager is in place this script
 # asks it to run update-zserv, which downloads the linux26 build from ZDaemon.
 #
 # Repeat runs keep the existing sample configurations and markers, and replace the
 # marked crontab block without touching other jobs. --force replaces the
-# manager in ~/bin. getwad is built or downloaded when it is missing, and
-# again when getwad.version in this tree or in the release is newer than the
-# copy already installed. The same version is left in place. The published
-# getwad is a static binary, so it does not need the host's libcurl or a
-# particular glibc. The manager fetches the configured game WADs at start.
+# manager in ~/bin. A release checks individual files against SHA256SUMS;
+# a checkout builds GetWAD locally. The manager fetches WADs at start.
 # A manager whose MANAGER_VERSION changed restarts a daemon that is already
 # running. The same version leaves that process alone. Server sessions stay
 # either way.
@@ -43,8 +40,8 @@ LOGDIR="${LOGDIR:-${INSTALL_DIR}/logs}"
 RUNDIR="${RUNDIR:-${INSTALL_DIR}/run}"
 USERBIN="${USERBIN:-${HOME}/bin}"
 GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
-# releases/latest/download follows the release GitHub currently marks latest.
-LATEST_BASE="${LATEST_BASE:-https://github.com/${GETWAD_REPO}/releases/latest/download}"
+RELEASE_TAG=""
+GETWAD_DOWNLOAD_BASE="${GETWAD_DOWNLOAD_BASE:-https://github.com/${GETWAD_REPO}/releases/download}"
 MANAGER_NAME="zserv_manager.sh"
 INSTALLER_NAME="zserv_manager_install.sh"
 CRON_MARK_BEGIN="# BEGIN zserv-hosting"
@@ -85,60 +82,7 @@ checkout_root() {
     printf '%s\n' "$root"
 }
 
-# A curl retry covers HTTP 429 and temporary server errors, but not a TLS
-# handshake failure (35) or an interrupted transfer (18, 52, 55, 56).
-download_release_asset() {
-    local url dest attempt rc
-    url="$1"
-    dest="$2"
-    for attempt in 1 2 3; do
-        : >"$dest" || return 1
-        if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
-            --speed-limit 100 --speed-time 30 -o "$dest" "$url"; then
-            return 0
-        else
-            rc=$?
-        fi
-        case "$rc" in
-            7|18|35|52|55|56) ;; # Connection or transfer failure.
-            28) break ;; # curl already retries timeouts.
-            *) return "$rc" ;; # Includes HTTP rejection and invalid certificates.
-        esac
-        if (( attempt < 3 )); then
-            info "↻ Retrying ${url##*/} (curl exit ${rc})"
-            sleep 2
-        fi
-    done
-    if command -v wget >/dev/null 2>&1; then
-        info "↻ Trying wget for ${url##*/}"
-        : >"$dest" || return 1
-        wget -q --timeout=30 --tries=2 -O "$dest" "$url"
-    else
-        return "$rc"
-    fi
-}
-
-# Stage in the destination directory: a failed request must not leave a
-# partial file in a location a later run treats as an installed asset.
-fetch() {
-    # bash 5.3.9 with set -u treats `local name="$1"` as an unbound `name` when
-    # the script itself is read from a pipe (`curl | bash`). Declare, then assign.
-    local name dest url partial
-    name="$1"
-    dest="$2"
-    url="${LATEST_BASE}/${name}"
-    info "⬇️  ${name}"
-    partial="$(mktemp "${dest}.download.XXXXXX")" || return 1
-    if ! download_release_asset "$url" "$partial" || [[ ! -s "$partial" ]]; then
-        rm -f -- "$partial"
-        info "❌ Could not download a non-empty ${name} from ${url}"
-        return 1
-    fi
-    if ! mv -fT -- "$partial" "$dest"; then
-        rm -f -- "$partial"
-        return 1
-    fi
-}
+# RELEASE_HELPERS
 
 ensure_user_path() {
     local profile marker
@@ -212,32 +156,14 @@ build_getwad_from_tree() {
         die "getwad failed to build or install. Check the destination and install a C compiler, make, libcurl and the zlib headers."
     fi
     rm -rf -- "$tmp"
-    install -m 644 "$root/templates/getwad/getwad.ini" "${BINDIR}/getwad.ini"
+    local ini="$BINDIR/getwad.ini" baseline="$BINDIR/.getwad.ini.sha256"
+    if [[ ! -L "$ini" ]] && { [[ ! -s "$ini" ]] ||
+        [[ -s "$baseline" && "$(sha256sum <"$ini" | awk '{print $1}')" == "$(cat "$baseline")" ]]; }; then
+        install -m 644 "$root/templates/getwad/getwad.ini" "$ini"
+        sha256sum <"$ini" | awk '{print $1}' >"$baseline"
+    fi
     install -m 644 "$root/src/getwad/VERSION" "${BINDIR}/getwad.version"
     info "✅ getwad built from the checkout at ${GETWAD_BIN}"
-}
-
-install_getwad_from_release() {
-    local bundle="$1" tmp
-    if [[ -n "$bundle" ]]; then
-        install -m 755 "$bundle/getwad" "$GETWAD_BIN"
-        install -m 644 "$bundle/getwad.ini" "${BINDIR}/getwad.ini"
-        install -m 644 "$bundle/getwad.version" "${BINDIR}/getwad.version"
-        info "✅ getwad installed at ${GETWAD_BIN}"
-        return
-    fi
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/getwad.XXXXXX")"
-    if ! fetch getwad "$tmp/getwad" || ! fetch getwad.version "$tmp/getwad.version" ||
-        ! fetch getwad.ini "$tmp/getwad.ini"; then
-        rm -rf -- "$tmp"
-        die "Could not download the GetWAD release files"
-    fi
-    install -m 755 "$tmp/getwad" "$GETWAD_BIN"
-    tr -d '[:space:]' <"$tmp/getwad.version" >"${BINDIR}/getwad.version"
-    printf '\n' >>"${BINDIR}/getwad.version"
-    install -m 644 "$tmp/getwad.ini" "${BINDIR}/getwad.ini"
-    rm -rf -- "$tmp"
-    info "✅ getwad installed at ${GETWAD_BIN}"
 }
 
 place_server_sample() {
@@ -253,21 +179,12 @@ place_server_sample() {
         dest="$dir/$name.$ext"
         if [[ -e "$dest" ]]; then
             info "  ${dest} already present, left in place"
-        elif [[ -n "$source" ]]; then
-            cp -p -- "$source/$asset.$ext" "$dest"
+        elif [[ -n "$RELEASE_TAG" ]]; then
+            publish_asset "$asset.$ext" "$dest" 600
         else
-            fetch "$asset.$ext" "$dest" || die "Could not install ${dest}"
+            cp -p -- "$source/$asset.$ext" "$dest"
         fi
     done
-}
-
-# Version recorded next to the installed getwad. Empty when the stamp is absent.
-installed_getwad_version() {
-    local stamp="${BINDIR}/getwad.version" found=""
-    [[ -f "$stamp" ]] || return 1
-    found="$(tr -d '[:space:]' <"$stamp")"
-    [[ -n "$found" ]] || return 1
-    printf '%s\n' "$found"
 }
 
 # True when the first version is strictly newer. Compared as versions, so
@@ -279,32 +196,6 @@ version_gt() {
     [[ "$winner" == "$1" && "$1" != "$2" ]]
 }
 
-# True when getwad has to be built or downloaded. A missing binary, or a
-# missing version stamp, always does. A local install compares its version
-# file. A remote install fetches getwad.version, so the binary
-# is downloaded only when that version is newer than the installed one.
-getwad_needs_install() {
-    local version_file="$1" have="" offered="" page
-    [[ -x "$GETWAD_BIN" ]] || return 0
-    have="$(installed_getwad_version || true)"
-    [[ -n "$have" ]] || return 0
-    if [[ -n "$version_file" ]]; then
-        offered="$(tr -d '[:space:]' <"$version_file")"
-        [[ -n "$offered" ]] || die "GetWAD version is empty: ${version_file}"
-        version_gt "$offered" "$have"
-        return
-    fi
-    page="$(mktemp "${TMPDIR:-/tmp}/getwad.version.XXXXXX")"
-    if ! fetch getwad.version "$page"; then
-        rm -f -- "$page"
-        die "Could not read getwad.version from ${LATEST_BASE}/getwad.version"
-    fi
-    offered="$(tr -d '[:space:]' <"$page")"
-    rm -f -- "$page"
-    [[ -n "$offered" ]] || die "Downloaded getwad.version is empty"
-    version_gt "$offered" "$have"
-}
-
 # MANAGER_VERSION= from a manager script. Empty when the line is absent.
 manager_version_of() {
     local file="$1" found=""
@@ -314,57 +205,24 @@ manager_version_of() {
     printf '%s\n' "$found"
 }
 
-# The file written to ~/bin must be the manager, and it must parse, before it
-# replaces whatever is already there. Prints the version that was installed
-# before this run, or "-" when there was nothing to replace. The caller restarts
-# the daemon only when that version and the new one differ.
-install_manager() {
-    local root force target tmp src previous="-"
-    root="$1"
-    force="$2"
-    target="$3"
-    tmp=""
-    src=""
-    if [[ -f "$target" ]]; then
-        previous="$(manager_version_of "$target" || true)"
-        [[ -n "$previous" ]] || previous="-"
+# Obtain every required release file before modifying the installation.
+prepare_release() {
+    local target="$1" force="$2" sample ext asset
+    release_manifest "$MANAGER_NAME" getwad getwad.ini getwad.version template.cfg template.rsp coop.cfg coop.rsp
+    stage_manager "$target"
+    if [[ -f "$target" && -f "$RELEASE_STAGE/$MANAGER_NAME" && "$force" != --force ]]; then
+        die "A different script is already at $target. Run $INSTALLER_NAME --force to replace it."
     fi
-    if [[ -n "$root" && -f "${root}/${MANAGER_NAME}" ]]; then
-        src="${root}/${MANAGER_NAME}"
-        grep -q '^MANAGER_VERSION=' "$src" || die "${src} is not ${MANAGER_NAME}"
-        bash -n "$src" || die "${src} does not parse"
-        if [[ "$src" != "$target" ]]; then
-            if [[ -f "$target" && "$force" != "--force" ]] && ! cmp -s "$src" "$target"; then
-                die "A different script is already at ${target}. Re-run with: ${INSTALLER_NAME} --force"
+    for sample in example coop; do
+        asset="$sample"
+        [[ "$sample" != example ]] || asset=template
+        for ext in cfg rsp; do
+            if [[ ! -e "$CFGDIR/$sample/$sample.$ext" ]]; then
+                stage_asset "$asset.$ext" "$CFGDIR/$sample/$sample.$ext"
             fi
-            if [[ -f "$target" && "$previous" != "-" && "$previous" != "$(manager_version_of "$src")" ]]; then
-                cp -p -- "$target" "${target}.${previous}"
-            fi
-            install -m 755 "$src" "$target"
-        fi
-        info "✅ ${MANAGER_NAME} installed at ${target}"
-        printf '%s\n' "$previous"
-        return 0
-    fi
-
-    tmp="$(mktemp "${TMPDIR:-/tmp}/zserv-manager.XXXXXX.sh")"
-    if ! fetch "$MANAGER_NAME" "$tmp"; then
-        rm -f -- "$tmp"
-        die "Could not download ${MANAGER_NAME} from ${LATEST_BASE}/${MANAGER_NAME}"
-    fi
-    grep -q '^MANAGER_VERSION=' "$tmp" || { rm -f -- "$tmp"; die "Downloaded file is not ${MANAGER_NAME}"; }
-    bash -n "$tmp" || { rm -f -- "$tmp"; die "Downloaded ${MANAGER_NAME} does not parse"; }
-    if [[ -f "$target" && "$force" != "--force" ]] && ! cmp -s "$tmp" "$target"; then
-        rm -f -- "$tmp"
-        die "A different script is already at ${target}. Re-run with: curl -fsSL ${LATEST_BASE}/${INSTALLER_NAME} | bash -s -- --force"
-    fi
-    if [[ -f "$target" && "$previous" != "-" && "$previous" != "$(manager_version_of "$tmp")" ]]; then
-        cp -p -- "$target" "${target}.${previous}"
-    fi
-    install -m 755 "$tmp" "$target"
-    rm -f -- "$tmp"
-    info "✅ ${MANAGER_NAME} installed at ${target}"
-    printf '%s\n' "$previous"
+        done
+    done
+    stage_getwad
 }
 
 # The running daemon loaded the previous script. After a version change, stop
@@ -386,61 +244,67 @@ restart_daemon_if_version_changed() {
 }
 
 install_all() {
-    local force dir root bundle="" manager_dir="" templates="" coop_dir="" wad_version="" target previous
-    force="${1:-}"
-    root=""
-    target="${USERBIN}/${MANAGER_NAME}"
-    previous="-"
+    local force="${1:-}" dir root templates coop_dir target="$USERBIN/$MANAGER_NAME"
+    local previous="-" have="" offered="" checkout_manager="" replace=0
     case "$force" in
         ""|--force) ;;
         *) die "Unknown option: ${force} (expected --force)" ;;
     esac
-
-    for cmd in curl tar strings crontab install mkdir cp chmod mv; do
+    for cmd in curl tar strings crontab install mkdir cp chmod mv sha256sum; do
         need_cmd "$cmd"
     done
-
+    if [[ -f "$target" ]]; then
+        previous="$(manager_version_of "$target" || true)"
+        [[ "$previous" =~ ^[0-9]+([.][0-9]+)*$ ]] || previous="-"
+    fi
     dir="$(script_root)"
-    root="$(checkout_root "$dir")"
-    if [[ -n "$root" ]]; then
-        manager_dir="$root/src"
+    if [[ -z "$RELEASE_TAG" ]]; then
+        root="$(checkout_root "$dir")"
+        [[ -n "$root" ]] || die "Run this source installer from a checkout or use the GitHub release installer."
+        info "🛠️  Installing from the checkout at $root"
         templates="$root/templates/server"
         coop_dir="$root/examples/servers/coop"
-        wad_version="$root/src/getwad/VERSION"
-        info "🛠️  Installing from the checkout at ${root}"
-    elif [[ -n "$dir" && -f "$dir/$MANAGER_NAME" ]]; then
-        local asset
-        for asset in template.cfg template.rsp coop.cfg coop.rsp getwad getwad.ini getwad.version; do
-            [[ -s "$dir/$asset" ]] || die "Incomplete release: missing ${dir}/${asset}"
-        done
-        bundle="$dir"
-        manager_dir="$dir"
-        templates="$dir"
-        coop_dir="$dir"
-        wad_version="$dir/getwad.version"
-        info "🛠️  Installing from the unpacked release at ${bundle}"
+        checkout_manager="$root/src/$MANAGER_NAME"
+        manager_version_of "$checkout_manager" >/dev/null || die "Invalid manager in $root/src"
+        bash -n "$checkout_manager" || die "Invalid manager script"
+        if ! cmp -s -- "$checkout_manager" "$target"; then
+            [[ ! -f "$target" || "$force" == --force ]] || die "A different script is already at $target. Re-run with --force."
+            replace=1
+        fi
+        offered="$(cat "$root/src/getwad/VERSION")"
+        [[ -n "$offered" ]] || die "GetWAD version is empty"
+        [[ ! -f "$BINDIR/getwad.version" ]] || have="$(cat "$BINDIR/getwad.version")"
     else
-        info "🛠️  Installing from ${LATEST_BASE}/"
+        templates=""
+        coop_dir=""
+        RELEASE_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/zserv-install.XXXXXX")"
+        trap 'rm -rf -- "$RELEASE_STAGE"' EXIT
+        RELEASE_BUNDLE=""
+        if [[ -n "$dir" && -f "$dir/$MANAGER_NAME" ]]; then
+            RELEASE_BUNDLE="$dir"
+            info "🛠️  Installing from the unpacked release at $RELEASE_BUNDLE"
+        else
+            info "🛠️  Installing from ${GETWAD_DOWNLOAD_BASE%/}/$RELEASE_TAG/"
+        fi
+        prepare_release "$target" "$force"
+        [[ ! -f "$RELEASE_STAGE/$MANAGER_NAME" ]] || replace=1
     fi
 
     mkdir -p "$USERBIN" "$BINDIR" "$CFGDIR" "$WADDIR" "$LOGDIR" "$RUNDIR"
-    previous="$(install_manager "$manager_dir" "$force" "$target")"
+    if (( replace )) && [[ "$previous" != "-" ]]; then
+        cp -p -- "$target" "$target.$previous"
+    fi
+    if [[ -n "$RELEASE_TAG" ]]; then
+        publish_asset "$MANAGER_NAME" "$target" 755
+        publish_getwad
+    else
+        if (( replace )) || [[ ! -x "$target" ]]; then install -m 755 "$checkout_manager" "$target"; fi
+        if [[ ! -x "$GETWAD_BIN" || -z "$have" ]] || version_gt "$offered" "$have"; then
+            build_getwad_from_tree "$root"
+        fi
+    fi
     place_server_sample example "$templates" template
     place_server_sample coop "$coop_dir" coop
-
-    # Missing binary, or a newer getwad.version than the one recorded beside
-    # the installed copy. --force still replaces the manager. It does not by
-    # itself download getwad again when the version is the same.
-    if getwad_needs_install "$wad_version"; then
-        if [[ -n "$root" ]]; then
-            build_getwad_from_tree "$root" \
-                || die "A checkout install builds getwad from source. Install a C compiler, make, libcurl, and the zlib headers (Debian: zlib1g-dev)."
-        else
-            install_getwad_from_release "$bundle"
-        fi
-    else
-        info "✅ getwad $(installed_getwad_version) already installed"
-    fi
 
     ensure_user_path
     info "🛠️  Installing crontab entries..."

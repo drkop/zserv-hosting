@@ -36,7 +36,18 @@ stage="$tmp/zserv-hosting"
 mkdir -- "$stage"
 
 # Keep the public asset basenames stable for existing update clients.
-install -m 755 "$root/src/zserv_manager.sh" "$root/src/zserv_manager_install.sh" "$stage/"
+install -m 755 "$root/src/zserv_manager.sh" "$stage/"
+# Both published commands must work as single files. Keep the download and
+# verification code in one place, and pin the installer before hashing it.
+sed -n '/^# BEGIN release helpers$/,/^# END release helpers$/p' "$stage/zserv_manager.sh" >"$tmp/helpers"
+grep -qx '# END release helpers' "$tmp/helpers"
+installer="$stage/zserv_manager_install.sh"
+sed -e "s/^RELEASE_TAG=\"\"$/RELEASE_TAG=\"$tag\"/" \
+    -e "/^# RELEASE_HELPERS\$/r $tmp/helpers" "$root/src/zserv_manager_install.sh" >"$installer"
+grep -Fxq "RELEASE_TAG=\"$tag\"" "$installer"
+grep -qx '# END release helpers' "$installer"
+bash -n "$installer"
+chmod 755 "$installer"
 install -m 644 "$root/templates/server/template.cfg" "$root/templates/server/template.rsp" "$stage/"
 install -m 644 "$root/examples/servers/coop/coop.cfg" "$root/examples/servers/coop/coop.rsp" "$stage/"
 install -m 755 "$getwad" "$stage/getwad"
@@ -48,11 +59,15 @@ install -m 644 "$root/LICENSE" "$stage/LICENSE"
 files=(zserv_manager.sh zserv_manager_install.sh template.cfg template.rsp coop.cfg coop.rsp
     getwad getwad.ini getwad.version getwad-COPYING LICENSE)
 archive="zserv-hosting-${tag}.tar.gz"
+# The internal manifest covers the unpacked files. The public one also
+# covers the compressed archive, which cannot contain its own digest.
+(cd -- "$stage" && sha256sum -- "${files[@]}") >"$stage/SHA256SUMS"
 tar -C "$tmp" -czf "$tmp/$archive" zserv-hosting
 
 for asset in "${files[@]}"; do
     cp -p -- "$stage/$asset" "$output/"
 done
 cp -p -- "$tmp/$archive" "$output/"
-(cd -- "$output" && sha256sum -- "${files[@]}" "$archive") >"$tmp/SHA256SUMS"
+cp -- "$stage/SHA256SUMS" "$tmp/SHA256SUMS"
+(cd -- "$output" && sha256sum -- "$archive") >>"$tmp/SHA256SUMS"
 install -m 644 "$tmp/SHA256SUMS" "$output/SHA256SUMS"

@@ -11,7 +11,7 @@ Official builds: <https://www.zdaemon.org/?CMD=downloads>
 bash 4 or newer, python 3, a user crontab, and:
 
 ```text
-curl  tar  unzip  strings (binutils)  crontab  flock  gzip  install  python3
+curl  tar  unzip  strings (binutils)  crontab  flock  gzip  install  sha256sum  python3
 tmux or screen          tmux is used when both are installed
 ss (iproute2)           checks that the server port is free
 /lib/ld-linux.so.2      the 32-bit loader
@@ -53,7 +53,7 @@ From the current GitHub release, without cloning:
 curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
 ```
 
-`releases/latest/download/` follows the release GitHub marks latest. The installer places the manager, GetWAD and the `example` and `coop` server configurations, and obtains the ZDaemon engine from ZDaemon. Follow [Try the cooperative server](#try-the-cooperative-server) to start playing.
+`releases/latest/download/` selects the installer GitHub marks latest. Each published installer uses its own release tag for `SHA256SUMS` and all project files. It checks the files before installing the manager, GetWAD and the `example` and `coop` server configurations. It obtains the engine separately from ZDaemon. Follow [Try the cooperative server](#try-the-cooperative-server) to start playing.
 
 From a checkout, the installer copies the source script and templates and builds `getwad`:
 
@@ -63,9 +63,9 @@ cd zserv-hosting
 ./src/zserv_manager_install.sh
 ```
 
-If the connection drops while fetching release files, the installer retries and can use `wget` if it is installed. To install from a release archive instead, download `zserv-hosting-v<version>.tar.gz` from the release's **Assets**, unpack it, and run `./zserv_manager_install.sh` in the unpacked `zserv-hosting/` directory.
+To select a specific release, download its `zserv_manager_install.sh` from **Assets** and run it in an empty directory. The installer retries transient connection and transfer failures with `curl`. Alternatively, unpack `zserv-hosting-v<version>.tar.gz` and run `./zserv_manager_install.sh` in the unpacked `zserv-hosting/` directory. The archive includes checksums for its files.
 
-Run the installer again to refresh the installation. It preserves your example configuration, WADs and unrelated crontab entries. It adds `~/bin` to `PATH` in `~/.profile` for new login shells. GetWAD is installed if missing or if the selected source provides a newer version. The release binary is statically linked.
+Run the release installer again to fetch only missing or changed files. It keeps existing server configurations, enable/stop markers, WADs and unrelated crontab entries. It adds `~/bin` to `PATH` in `~/.profile` for new login shells. Release builds of GetWAD are statically linked.
 
 If `~/bin/zserv_manager.sh` is already a different script, the installer stops. `--force` replaces it. When `MANAGER_VERSION` in the new file differs from the one that was installed, and the daemon is running, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. The previous script stays beside the new one as `zserv_manager.sh.<old>`:
 
@@ -113,15 +113,15 @@ zserv_manager.sh help
 ⏳ starting
 ```
 
-The number after the name is that server's `-port`. A line above the list names the wad while it is actually transferring. `waiting` is a server still in the queue. `wads not found` means that server's files are not in `wads/` yet. The daemon tries that server again on a later pass, and the other servers are started in the meantime. A server that is already up stays up when the daemon is restarted.
+The number after the name is that server's `-port`. Both `status` and `daemon status` show WAD progress above the list while the daemon fetches files. When the fetch finishes, follow the launch on the server's own line. `waiting` is a server still in the queue. `wads not found` means that server's files are not in `wads/` yet. The daemon tries that server again on a later pass, and the other servers are started in the meantime. A server that is already up stays up when the daemon is restarted.
 
 `getwad` is given every missing name for that server at once. It reads a zip's directory before downloading it, and one download installs every requested member that archive holds. Its log names each file it installed and each file it did not find. The summary after that is the files still missing from `wads/`.
 
-`update-self` compares `MANAGER_VERSION` in the installed script with the release GitHub marks latest. A newer release replaces `~/bin/zserv_manager.sh`, and the previous script stays beside it as `zserv_manager.sh.<old>`. When that version changes and the daemon is running, including while it is still fetching a wad, the daemon is stopped and started again from the new script. Server sessions stay as they are. The same version does not restart the daemon. Installing again with a newer `MANAGER_VERSION` does the same restart.
+`update` selects one GitHub release for the manager and GetWAD. The manager compares installed files with that release's `SHA256SUMS` and verifies each download before replacing files. `update-self` refreshes the manager alone, including a changed script with the same version. Keep local settings in the environment. The previous script is saved as `zserv_manager.sh.<old>`; a version change restarts a running daemon and keeps its server sessions.
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
-`update-getwad` replaces `getwad` and `getwad.ini` together when the latest release has a newer `getwad.version`.
+`update-getwad` checks the binary, version file and search list separately. It preserves a newer installed GetWAD and local edits to `getwad.ini`. The stock search list is tracked by `bin/.getwad.ini.sha256`. To restore the release defaults, move your `getwad.ini` aside and run `update-getwad`.
 
 ## Where things go
 
@@ -266,6 +266,7 @@ For checkout-only web testing, use the [web setup guide](docs/web-development.md
 | `CONFIG_SETTLE` | `3` seconds a config edit must sit still |
 | `LOG_DEBUG` | unset. Set to `1` to also log checks that changed nothing |
 | `GETWAD_REPO` | `drkop/zserv-hosting` |
+| `GETWAD_DOWNLOAD_BASE` | `https://github.com/<GETWAD_REPO>/releases/download`; for a mirror, supply the directory containing the `vX.Y.Z` directories |
 | `ZSERV_DOWNLOADS_URL` | the ZDaemon downloads page |
 
 ## Cutting a release
@@ -279,7 +280,7 @@ git push origin HEAD
 git push origin "v$version"
 ```
 
-The [release workflow](.github/workflows/release.yml) builds static GetWAD and runs [`scripts/package-release.sh`](scripts/package-release.sh). The GitHub assets and the manual-install archive provide the core manager, installer, server templates, the coop configuration, GetWAD with its configuration and version, and licenses. Check the standalone assets and archive against `SHA256SUMS`.
+The [release workflow](.github/workflows/release.yml) builds static GetWAD and runs [`scripts/package-release.sh`](scripts/package-release.sh). Packaging stamps the standalone installer with the tag and embeds the manager's download and verification functions. The GitHub assets and the manual-install archive provide the core manager, installer, server templates, the coop configuration, GetWAD with its configuration and version, and licenses. Check the standalone assets and archive against `SHA256SUMS`.
 
 ## License
 

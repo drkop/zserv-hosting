@@ -44,10 +44,11 @@ jobs:
           # published after a newer one. legacy keeps the highest vX.Y.Z.
           make_latest: legacy
           body: |
-            Install the core manager and GetWAD from the release assets, or unpack the archive
-            and run zserv_manager_install.sh. Review getwad-COPYING for GetWAD's license.
+            The installer checks the files for this release against SHA256SUMS.
+            You can also unpack the release archive and run zserv_manager_install.sh.
+            Review getwad-COPYING for GetWAD's license.
 
-            curl -fsSL https://github.com/drkop/zserv-hosting/releases/latest/download/zserv_manager_install.sh | bash
+            curl -fsSL https://github.com/drkop/zserv-hosting/releases/download/${{ github.ref_name }}/zserv_manager_install.sh | bash
           files: |
             ${{ runner.temp }}/release/*
           fail_on_unmatched_files: true

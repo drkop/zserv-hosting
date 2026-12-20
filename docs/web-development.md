@@ -28,7 +28,7 @@ When deploying the editor to an existing installation, copy both Python files to
 WEB=1 "$userbin/zserv_manager.sh" daemon restart
 ```
 
-Open `http://127.0.0.1:8092/`. Set the options in the manager's configuration block or supply them in the environment. If cron starts your daemon, give its startup jobs the same settings. See `logs/web.log` for listener errors.
+Open `http://127.0.0.1:8092/`. Supply the options in the environment so they survive manager updates. If cron starts or updates your daemon, give those jobs the same settings. See `logs/web.log` for listener errors.
 
 For remote access on a private interface, replace both addresses with your host and trusted peer:
 
