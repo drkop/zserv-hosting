@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Exercise the three installer entry points as a disposable user in zserv-deb13.
+# Exercise installer entry points and release mirrors as a disposable user in zserv-deb13.
 set -euo pipefail
+unset RELEASE_PRIMARY_BASE RELEASE_MIRROR_BASE GETWAD_MIRROR_BASE
 
 if (( $# != 1 || EUID != 0 )); then
     printf 'Usage (as root in zserv-deb13): %s <freshly-built-static-getwad>\n' "$0" >&2
@@ -17,7 +18,7 @@ first_start=()
 cleanup() {
     local rc=$? mode
     if (( rc != 0 )); then
-        for mode in checkout archive pipe transport; do
+        for mode in checkout archive pipe primary transport; do
             if [[ -f "$scratch/$mode.log" ]]; then tail -30 "$scratch/$mode.log" >&2; fi
         done
         if [[ -f "$scratch/home/checkout/data/logs/daemon.log" ]]; then
@@ -46,9 +47,20 @@ useradd --no-create-home --home-dir "$scratch/home" --shell /bin/bash "$user"
 user_created=1
 install -d -o "$user" -g "$user" "$scratch/home"
 bash "$root/scripts/package-release.sh" "v$version" "$1" "$scratch/release"
-mkdir -p "$scratch/mirror/download" "$scratch/mirror/api"
+mkdir -p "$scratch/mirror/download" "$scratch/mirror/api/tags" "$scratch/mirror/backup"
 printf '{"tag_name":"v%s"}\n' "$version" >"$scratch/mirror/api/latest"
 ln -s "$scratch/release" "$scratch/mirror/download/v$version"
+ln -s "$scratch/release" "$scratch/mirror/backup/v$version"
+ln -s "v$version" "$scratch/mirror/backup/latest"
+python3 - "$scratch/release/SHA256SUMS" "v$version" >"$scratch/mirror/api/tags/v$version" <<'PY'
+import json, pathlib, sys
+
+assets = []
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    digest, name = line.split("  ")
+    assets.append({"name": name, "digest": "sha256:" + digest})
+print(json.dumps({"tag_name": sys.argv[2], "assets": assets}))
+PY
 tar -C "$scratch" -xzf "$scratch/release/zserv-hosting-v$version.tar.gz"
 mv "$scratch/zserv-hosting" "$scratch/src"
 
@@ -68,16 +80,19 @@ done
 url="http://127.0.0.1:$(cat "$scratch/port")"
 cd /tmp
 
-for mode in checkout archive pipe; do
+provision_engine() {
+    local bin="$1/bin"
+    runuser -u "$user" -- mkdir -p -- "$bin"
+    runuser -u "$user" -- cp -p -- "$scratch/home/checkout/data/bin/"{zserv,zdaemon.wad,bots.cfg,zserv.cfg} "$bin/"
+}
+
+for mode in checkout archive pipe primary; do
     data="$scratch/home/$mode/data"
     userbin="$scratch/home/$mode/userbin"
     vars=(env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin" SESSION_TYPE=tmux WEB=0)
     # Fetch the upstream engine only once. The later cases exercise the
     # installer against an already provisioned engine in each separate tree.
-    if [[ "$mode" != checkout ]]; then
-        runuser -u "$user" -- mkdir -p -- "$data/bin"
-        runuser -u "$user" -- cp -p -- "$scratch/home/checkout/data/bin/"{zserv,zdaemon.wad,bots.cfg,zserv.cfg} "$data/bin/"
-    fi
+    if [[ "$mode" != checkout ]]; then provision_engine "$data"; fi
     release_url=http://127.0.0.1:1
     case "$mode" in
         checkout) cmd=("$root/src/zserv_manager_install.sh") ;;
@@ -87,6 +102,12 @@ for mode in checkout archive pipe; do
             # The child shell expands its own first argument.
             # shellcheck disable=SC2016
             cmd=(bash -o pipefail -c 'curl -fsS "$1" | bash' bash "$release_url/v$version/zserv_manager_install.sh")
+            ;;
+        primary)
+            vars+=(RELEASE_PRIMARY_BASE="$url/backup/" GETWAD_API=http://127.0.0.1:1)
+            runuser -u "$user" -- curl -fsSL "$url/backup/latest/zserv_manager_install.sh" \
+                -o "$scratch/home/installer.sh"
+            cmd=(bash "$scratch/home/installer.sh")
             ;;
     esac
     # The installer fetches the real ZDaemon binary. Retry transient upstream errors.
@@ -118,6 +139,7 @@ for mode in checkout archive pipe; do
         checkout) grep -F 'Building getwad from ' "$scratch/$mode.log" >/dev/null ;;
         archive) grep -F 'Installing from the unpacked release' "$scratch/$mode.log" >/dev/null ;;
         pipe) grep -F "Installing from $url/download/v$version/" "$scratch/$mode.log" >/dev/null ;;
+        primary) grep -F "Installing from $url/backup/v$version/" "$scratch/$mode.log" >/dev/null ;;
     esac
     if [[ "$mode" != checkout ]]; then cmp "$scratch/release/getwad" "$data/bin/getwad"; fi
     crontab -u "$user" -l >"$scratch/crontab"
@@ -152,6 +174,27 @@ asset="${url##*/}"
 for ((index=0; index<${#args[@]}-1; index++)); do
     if [[ "${args[index]}" == -o ]]; then dest="${args[index+1]}"; break; fi
 done
+if [[ "$TRANSPORT_CASE" == tagged || "$TRANSPORT_CASE" == mirror* ]]; then
+    printf '%s\n' "$url" >>"$CLIENT_LOG"
+    case "$url" in
+        https://github.com/test/project/releases/download/"$TAG"/*)
+            [[ "$TRANSPORT_CASE:$asset" == tagged:getwad ]] || exit 35
+            args[-1]="$ORIGIN/download/$TAG/getwad" ;;
+        https://api.github.com/repos/test/project/releases/tags/"$TAG")
+            args[-1]="$ORIGIN/api/tags/$TAG" ;;
+        https://api.github.com/repos/test/project/contents/*"?ref=$TAG")
+            [[ "$TRANSPORT_CASE" == tagged && "$*" == *'Accept: application/vnd.github.raw+json'* ]] || exit 2
+            args[-1]="$ORIGIN/contents/${url#*/contents/}" ;;
+        "$ORIGIN/backup/$TAG/"*)
+            [[ "$asset" != SHA256SUMS ]] || exit 2
+            if [[ "$TRANSPORT_CASE:$asset" == mirror-corrupt:coop.rsp ]]; then
+                printf 'bad sample\n' >"$dest"
+                exit 0
+            fi ;;
+        *) exit 2 ;;
+    esac
+    exec "$REAL_CURL" "${args[@]}"
+fi
 printf 'curl %s\n' "$asset" >>"$CLIENT_LOG"
 case "$TRANSPORT_CASE:$asset" in
     recover:SHA256SUMS)
@@ -238,6 +281,54 @@ cmp "$scratch/installed-getwad.ini" "$data/bin/getwad.ini"
 test "$(cat "$client_log")" = $'curl SHA256SUMS\ncurl zserv_manager.sh\ncurl getwad'
 printf 'ok  force repairs changed executables while preserving local GetWAD settings\n'
 
+# Serve only the checked-in files that are identical to the release assets.
+for path in src/zserv_manager.sh src/getwad/VERSION templates/getwad/getwad.ini \
+    templates/server/template.{cfg,rsp} examples/servers/coop/coop.{cfg,rsp}; do
+    install -D -m 644 "$root/$path" "$scratch/mirror/contents/$path"
+done
+run_fallback_install() {
+    local fallback=""
+    [[ "$1" == tagged ]] || fallback="$url/backup/"
+    rm -f -- "$client_log"
+    timeout 60 runuser -u "$user" -- env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin" \
+        TMPDIR="$scratch/home" GETWAD_REPO=test/project GETWAD_API= GETWAD_DOWNLOAD_BASE= \
+        RELEASE_MIRROR_BASE="$fallback" GETWAD_MIRROR_BASE= PATH="$scratch/clients:$PATH" \
+        ORIGIN="$url" TAG="v$version" REAL_CURL="$real_curl" CLIENT_LOG="$client_log" TRANSPORT_CASE="$1" \
+        bash -s <"$installer" >>"$scratch/transport.log" 2>&1
+}
+for mode in mirror tagged; do
+    data="$scratch/home/$mode/data"
+    userbin="$scratch/home/$mode/bin"
+    provision_engine "$data"
+    if [[ "$mode" == mirror ]]; then
+        crontab -u "$user" -l >"$scratch/crontab"
+        if run_fallback_install mirror-corrupt; then exit 1; fi
+        grep -Fq 'SHA256 mismatch: coop.rsp' "$scratch/transport.log"
+        test ! -e "$userbin"
+        test ! -e "$data/cfg"
+        test ! -e "$data/bin/getwad"
+        crontab -u "$user" -l | cmp - "$scratch/crontab"
+        printf 'ok  a bad mirror sample stops installation before any files or cron entries change\n'
+    fi
+    run_fallback_install "$mode"
+    test "$(grep -c '/releases/tags/' "$client_log")" = 1
+    test "$(grep -c '/SHA256SUMS$' "$client_log")" = 3
+    if [[ "$mode" == mirror ]]; then
+        test "$(grep -Fc "$url/backup/v$version/" "$client_log")" = 8
+    else
+        test "$(grep -c '/contents/' "$client_log")" = 7
+    fi
+    cmp "$scratch/release/zserv_manager.sh" "$userbin/zserv_manager.sh"
+    for asset in getwad getwad.ini getwad.version; do cmp "$scratch/release/$asset" "$data/bin/$asset"; done
+    for ext in cfg rsp; do
+        cmp "$scratch/release/template.$ext" "$data/cfg/example/example.$ext"
+        cmp "$scratch/release/coop.$ext" "$data/cfg/coop/coop.$ext"
+    done
+    test -f "$data/cfg/example/nostart"
+    test -f "$data/cfg/coop/nostart"
+    printf 'ok  %s fallback installs all eight assets against the packaged tag after manifest TLS failure\n' "$mode"
+done
+
 data="$scratch/home/checkout/data"
 userbin="$scratch/home/checkout/userbin"
 # Exercise the shipped FreeDoom download settings rather than the caller's.
@@ -319,6 +410,16 @@ check_idle_status "⚪ disabled (nostart)  coop  $coop_port"
 # Stop waits for the daemon to finish the start --all pass and leaves a
 # separate marker we can use to test enable without clearing stopped.
 "${first_start[@]}" stop example
+"${first_start[@]}" restart --all
+"${first_start[@]}" stop-all
+"${first_start[@]}" start-all
+test -f "$data/cfg/example/stopped"
+test ! -e "$data/cfg/coop/stopped"
+for action in start stop restart; do
+    if "${first_start[@]}" "$action" missing; then exit 1; fi
+done
+test ! -e "$data/cfg/missing"
+printf 'ok  bulk and legacy selectors skip disabled servers and unknown names are refused\n'
 test ! -e "$data/wads/freedoom2.wad"
 test ! -e "$data/wads/.zserv-wad-download"
 if grep -Fq 'freedoom2.wad (FreeDoom' "$data/logs/daemon.log"; then
@@ -339,6 +440,35 @@ test ! -e "$data/cfg/missing"
 test ! -e "$data/run/manager.sock"
 test -f "$data/cfg/coop/nostart"
 printf 'ok  invalid selectors and argument counts are rejected without starting the daemon\n'
+
+# A saved installer and update-self must agree on when to restart the daemon.
+reinstall_checkout() {
+    timeout 60 runuser -u "$user" -- env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin" \
+        SESSION_TYPE=tmux WEB=0 DAEMON_INTERVAL=1 GETWAD_DOWNLOAD_BASE=http://127.0.0.1:1 \
+        "$root/src/zserv_manager_install.sh" "$@" >>"$scratch/checkout.log" 2>&1
+}
+simulate_old_manager() {
+    runuser -u "$user" -- sed -i 's/^MANAGER_VERSION=.*/MANAGER_VERSION="0.0.1"/' "$userbin/zserv_manager.sh"
+}
+simulate_old_manager
+printf '999999999\n' | runuser -u "$user" -- tee "$data/run/manager.pid" >/dev/null
+reinstall_checkout --force
+test ! -e "$data/run/manager.sock"
+rm -f -- "$data/run/manager.pid"
+printf 'ok  installer upgrade ignores a stale daemon PID\n'
+
+# Reject an invalid port for just this server. The daemon must still reply
+# to the next request and leave the other server's intent unchanged.
+bad="$data/cfg/badport"
+runuser -u "$user" -- mkdir "$bad"
+runuser -u "$user" -- touch "$bad/badport.cfg" "$bad/badport.rsp" "$bad/stopped"
+"${first_start[@]}" start badport
+"${first_start[@]}" stop example
+check_idle_status '🔴 port unavailable  badport'
+"${first_start[@]}" stop badport
+"${first_start[@]}" daemon stop
+rm -rf -- "$bad"
+printf 'ok  a failed port check leaves the daemon available for other requests\n'
 
 # Hold the WAD lock so both status commands see the same in-progress start.
 runuser -u "$user" -- touch "$data/wads/.zserv-wad.lock"
@@ -370,10 +500,14 @@ grep -Fx '0.12.1' "$data/wads/.freedoom2.wad.version" >/dev/null
 test ! -e "$data/wads/.zserv-wad-download"
 printf 'ok  enable coop starts the daemon, fetches FreeDoom 0.12.1 on first launch, and loads MAP01\n'
 
+coop_pid() {
+    runuser -u "$user" -- tmux list-panes -t coop: -F '#{pane_pid}'
+}
+
 # Exercise a genuine self-replacement with the running daemon and server intact.
 old_pid="$(cat "$data/run/manager.pid")"
-game_pid="$(runuser -u "$user" -- tmux list-panes -t coop: -F '#{pane_pid}')"
-runuser -u "$user" -- sed -i 's/^MANAGER_VERSION=.*/MANAGER_VERSION="0.0.1"/' "$userbin/zserv_manager.sh"
+game_pid="$(coop_pid)"
+simulate_old_manager
 upgrade=(runuser -u "$user" -- env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin"
     SESSION_TYPE=tmux WEB=0 DAEMON_INTERVAL=1 GETWAD_API="$url/api" GETWAD_DOWNLOAD_BASE="$url/download"
     LATEST_BASE=http://127.0.0.1:1 "$userbin/zserv_manager.sh" update-self)
@@ -384,9 +518,14 @@ cmp "$scratch/release/zserv_manager.sh" "$userbin/zserv_manager.sh"
 grep -qx 'MANAGER_VERSION="0.0.1"' "$userbin/zserv_manager.sh.0.0.1"
 timeout 45 "${upgrade[@]}"
 test "$(cat "$data/run/manager.pid")" = "$new_pid"
-test "$(runuser -u "$user" -- tmux list-panes -t coop: -F '#{pane_pid}')" = "$game_pid"
+test "$(coop_pid)" = "$game_pid"
 wait_running coop "$coop_port" 15 'map01: MAP01'
 printf 'ok  self-update restarts only a changed manager version and keeps the live coop process\n'
+simulate_old_manager
+reinstall_checkout --force
+test "$(cat "$data/run/manager.pid")" != "$new_pid"
+test "$(coop_pid)" = "$game_pid"
+printf 'ok  checkout installer restarts a live daemon on version change without restarting the server\n'
 
 "${first_start[@]}" disable coop
 test -f "$data/cfg/coop/nostart"
@@ -405,8 +544,28 @@ check_idle_status "🟢 running (tmux)  example  $example_port"
 printf 'ok  watchdog and explicit starts leave no global activity\n'
 printf 'ok  enable --all preserves stopped; start resumes an explicitly stopped server\n'
 
-timeout 60 runuser -u "$user" -- env HOME="$scratch/home" INSTALL_DIR="$data" USERBIN="$userbin" \
-    GETWAD_DOWNLOAD_BASE=http://127.0.0.1:1 "$root/src/zserv_manager_install.sh" >>"$scratch/checkout.log" 2>&1
+# A synchronous stop on the other server waits for the preceding command to
+# finish. Plain start keeps a running session; restart replaces it.
+"${first_start[@]}" start coop
+"${first_start[@]}" stop example
+wait_down example "$example_port"
+game_pid="$(coop_pid)"
+"${first_start[@]}" start --all
+wait_running example "$example_port" 15 'map01: MAP01'
+test "$(coop_pid)" = "$game_pid"
+"${first_start[@]}" restart coop
+"${first_start[@]}" stop example
+test "$(coop_pid)" != "$game_pid"
+wait_running coop "$coop_port" 15 'map0[12]: MAP0[12]'
+"${first_start[@]}" restart --all
+wait_running example "$example_port" 15 'map01: MAP01'
+wait_running coop "$coop_port" 15 'map0[12]: MAP0[12]'
+test ! -e "$data/cfg/example/stopped"
+printf 'ok  start keeps live sessions, restart replaces them and restart --all resumes stopped servers\n'
+
+old_pid="$(cat "$data/run/manager.pid")"
+reinstall_checkout
+test "$(cat "$data/run/manager.pid")" = "$old_pid"
 test ! -e "$data/cfg/coop/nostart"
 test ! -e "$data/cfg/example/nostart"
 wait_running coop "$coop_port" 15 'map0[12]: MAP0[12]'

@@ -510,42 +510,46 @@ static BOOL url_ok(const char *s)
 	return TRUE;
 }
 
-static BOOL add_check(const char *url)
+/* Local change: all configured source lists use the same validation, size
+ * limit and duplicate handling. Keep their order and separate ownership. */
+static BOOL add_source(char **pages, int *count, const char *url)
 {
 	int i;
 
-	if (!url || !url_ok(url))
+	if (!url || !url_ok(url) || *count >= MAX_PREDEF)
 		return FALSE;
-	if (npredef>=MAX_PREDEF)
-		return FALSE;
-	for (i=0; i<npredef; i++)
-	{
-		if (!strcmp(predef[i],url))
+	for (i=0; i<*count; i++)
+		if (!strcmp(pages[i],url))
 			return TRUE;
-	}
-	if ( (predef[npredef]=strdup(url)) == NULL )
+	if ((pages[*count] = strdup(url)) == NULL)
 		return FALSE;
-	npredef++;
+	(*count)++;
 	return TRUE;
 }
 
-static BOOL add_check2(const char *url)
+static int read_sources(const char *prefix, char **pages, int *count)
+{
+	int i, n;
+	char key[32], url[MAX_HREF_SIZE+1];
+
+	snprintf(key,sizeof(key),"n%s",prefix);
+	n = GetPrivateProfileInt(g_ini_section,key,0,g_ini_name);
+	for (i=0; i<n && *count<MAX_PREDEF; i++)
+	{
+		snprintf(key,sizeof(key),"%s%03d",prefix,i);
+		GetPrivateProfileString(g_ini_section,key,"",url,MAX_HREF_SIZE,g_ini_name);
+		ltrim(url);
+		rtrim(url);
+		add_source(pages,count,url);
+	}
+	return n;
+}
+
+static void add_suggested_sources(char **pages, int *count)
 {
 	int i;
-
-	if (!url || !url_ok(url))
-		return FALSE;
-	if (nextras>=MAX_PREDEF)
-		return FALSE;
-	for (i=0; i<nextras; i++)
-	{
-		if (!strcmp(extras[i],url))
-			return TRUE;
-	}
-	if ( (extras[nextras]=strdup(url)) == NULL )
-		return FALSE;
-	nextras++;
-	return TRUE;
+	for (i=0; suggested[i]; i++)
+		add_source(pages,count,suggested[i]);
 }
 
 /*
@@ -562,8 +566,7 @@ static int  install_ext_count;
 
 static int read_params(const char *force_wad_dir, BOOL fetching)
 {
-	int   i,n;
-	char  jnk[32],temp[MAX_HREF_SIZE+1];
+	int i;
 
 	for (i=0; i<npredef; i++)
 		free(predef[i]);
@@ -597,55 +600,18 @@ static int read_params(const char *force_wad_dir, BOOL fetching)
 	npredef = nextras = 0;
 	if (getwad_version==1)
 	{
-		n = GetPrivateProfileInt(g_ini_section,"npredef",0,g_ini_name);
-		if (n<0)
-			n = 0;
-		for (i=0; i<n; i++)
-		{
-			sprintf(jnk,"predef%03d",i);
-			GetPrivateProfileString(g_ini_section,jnk,"",temp,MAX_HREF_SIZE,g_ini_name);
-			ltrim(temp);
-			rtrim(temp);
-			add_check(temp);
-		}
+		read_sources("predef",predef,&npredef);
 		if (npredef==0)
-		{
-			for (i=0; suggested[i]; i++)
-				add_check(suggested[i]);
-		}
+			add_suggested_sources(predef,&npredef);
 	}
 	else
 	{
-		n = GetPrivateProfileInt(g_ini_section,"nextra",0,g_ini_name);
-		if (n<0)
-			n = 0;
-		for (i=0; i<n; i++)
-		{
-			sprintf(jnk,"extra%03d",i);
-			GetPrivateProfileString(g_ini_section,jnk,"",temp,MAX_HREF_SIZE,g_ini_name);
-			ltrim(temp);
-			rtrim(temp);
-			add_check2(temp);
-		}
+		read_sources("extra",extras,&nextras);
 		if (fetching)
 		{
-			add_check2(g_server_search);
-			n = GetPrivateProfileInt(g_ini_section,"nmaster",0,g_ini_name);
-			if (n<0)
-				n = 0;
-			for (i=0; i<n; i++)
-			{
-				sprintf(jnk,"master%03d",i);
-				GetPrivateProfileString(g_ini_section,jnk,"",temp,MAX_HREF_SIZE,g_ini_name);
-				ltrim(temp);
-				rtrim(temp);
-				add_check2(temp);
-			}
-			if (n==0)
-			{
-				for (i=0; suggested[i]; i++)
-					add_check2(suggested[i]);
-			}
+			add_source(extras,&nextras,g_server_search);
+			if (read_sources("master",extras,&nextras) <= 0)
+				add_suggested_sources(extras,&nextras);
 		}
 	}
 
@@ -2194,6 +2160,26 @@ static const char *target_name(req_type tt)
 	                        target_basename;
 }
 
+/* A bare name can match any of these archive members. Search engines get
+ * fewer queries, in a different order. Explicit extensions are identical
+ * for listings and searches: the ZIP, then the requested file itself. */
+static const req_type archive_types[] = { REQ_PK3, REQ_PK7, REQ_WAD, REQ_DEH, REQ_BEX };
+static const req_type search_types[] = { REQ_WAD, REQ_PK3, REQ_PK7 };
+
+static void target_names(const char **names, const req_type *defaults, unsigned count)
+{
+	unsigned i;
+	*names++ = target_zipname;
+	if (target_type == REQ_UNSPECIFIED)
+	{
+		for (i=0; i<count; i++)
+			*names++ = target_name(defaults[i]);
+	}
+	else if (target_type != REQ_ZIP)
+		*names++ = target_name(target_type);
+	*names = NULL;
+}
+
 static uint32_t wad_le32(const unsigned char *p)
 {
 	return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
@@ -2256,7 +2242,6 @@ static int target_found_in_probe(void)
 {
 	/* For a bare name, follow the same preference as ZIP extraction. A
 	 * probe cannot satisfy a request for the archive itself. */
-	static const req_type types[] = { REQ_PK3, REQ_PK7, REQ_WAD, REQ_DEH, REQ_BEX };
 	unsigned i;
 	if (target_type == REQ_ZIP)
 		return 0;
@@ -2264,8 +2249,8 @@ static int target_found_in_probe(void)
 		return target_wad_ready();
 	if (target_type != REQ_UNSPECIFIED)
 		return installed_index(target_name(target_type)) >= 0;
-	for (i=0; i<countof(types); i++)
-		if (installed_index(target_name(types[i])) >= 0)
+	for (i=0; i<countof(archive_types); i++)
+		if (installed_index(target_name(archive_types[i])) >= 0)
 			return 1;
 	return 0;
 }
@@ -2381,7 +2366,6 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 	const char      *hdr, *stry[2], *cerrmsg, *tgtname;
 	char            *errmsg, *outname;
 	req_type        tt;
-	static req_type def_types[] = { REQ_PK3, REQ_PK7, REQ_WAD, REQ_DEH, REQ_BEX };
 
 	fsize = filesize(fname);
 	hdr = file_header(fname);
@@ -2512,9 +2496,9 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 			default:
 			{
 				log_out(gwp,"Opening ZIP file...");
-				for (j=0;  j<countof(def_types);  j++)
+				for (j=0;  j<countof(archive_types);  j++)
 				{
-					tt = def_types[j];
+					tt = archive_types[j];
 					tgtname = target_name(tt);
 					outname = make_outname(wad_dir,tgtname);
 
@@ -2701,47 +2685,18 @@ static BOOL handle_zip_or_wad(getwad_parms *gwp,const char *fname,const char *ur
 	return FALSE;
 }
 
-/* A search page (%s in the URL that was fetched) and a directory listing
-   are matched the same way. The wad itself, then the zip of that exact
-   basename. After both miss: the zip one letter shorter, then a longer
-   zip whose name starts with that basename. A longer zip is downloaded
-   only when its directory names a file still wanted. Anything that does
-   not start with the basename is not opened. */
-static int page_is_search;
-/* 1 while the link was chosen because its name is close to the basename,
-   not because it is the exact file. Such a link is kept only when its
-   directory names a file still wanted. */
-static int href_is_near;
 static void parse_page(getwad_parms *gwp, const char *fname, const char *base_url, int level);
 /* inet_fetch writes the final URL here. One buffer, not a 4 KB array on
    every try_page and take_href frame: those frames sit under parse_page,
    and a directory of ordinary links overflowed the stack. */
 static char real_url_buf[4096];
 
-/* Try one link. 1 when this wad is now installed.
-   The file named by tempname belongs to the caller. This never removes it. */
-static int take_href(getwad_parms *gwp, const char *href, const char *tempname, int level)
+/* A listing and an exact link use the same transfer. The caller owns the
+ * temporary path and can reuse it for the next candidate. */
+static BOOL fetch_page_file(getwad_parms *gwp, const char *url, const char *tempname)
 {
 	transfer_parms   tp;
 	inet_error_type  iet;
-
-	/* A near name is not the file. Read its directory first. A server that
-	   answers 206 lists the members without the body, and the archive is
-	   downloaded only when one of those members is still wanted. A server
-	   that answers 200 is left alone. */
-	if (href_is_near)
-	{
-		if (probe_zip_directory(gwp, href))
-		{
-			if (target_found_in_probe())
-			{
-				gwp->success = TRUE;
-				return 1;
-			}
-		}
-		log_rejected_candidate(gwp);
-		return 0;
-	}
 
 	tp.first_bytes = TRUE;
 	tp.gwp         = gwp;
@@ -2753,15 +2708,35 @@ static int take_href(getwad_parms *gwp, const char *href, const char *tempname, 
 		return 0;
 	}
 	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-	iet = inet_fetch((char *)href,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url_buf);
+	iet = inet_fetch((char *)url,page_transfer,transfer_reset,page_status,0,0,NULL,&tp,TRANSFER_LIMIT,real_url_buf);
 	if (close(tp.fd))
 		iet = INETERR_CANNOTREAD;
-	tp.fd = -1;
 	if (gwp->please_stop || iet!=INETERR_NOERROR)
 	{
 		log_rejected_candidate(gwp);
 		return 0;
 	}
+	return TRUE;
+}
+
+/* A near match is only a candidate if its central directory lists a wanted
+ * member. Do not fetch the complete archive to find that out. */
+static void try_near_links(getwad_parms *gwp, char **hrefs, const int *indices, int count)
+{
+	int i;
+	for (i=0; i<count && !gwp->success && !gwp->please_stop; i++)
+	{
+		if (probe_zip_directory(gwp,hrefs[indices[i]]) && target_found_in_probe())
+			gwp->success = TRUE;
+		else
+			log_rejected_candidate(gwp);
+	}
+}
+
+static int take_href(getwad_parms *gwp, const char *href, const char *tempname, int level)
+{
+	if (!fetch_page_file(gwp,href,tempname))
+		return 0;
 	if (handle_zip_or_wad(gwp,tempname,real_url_buf))
 	{
 		if (!gwp->success)
@@ -2775,11 +2750,8 @@ static int take_href(getwad_parms *gwp, const char *href, const char *tempname, 
 	 */
 	if (level < 1)
 	{
-		int was_search = page_is_search;
 		log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Trying to parse it as HTML..." EOL EOL);
-		page_is_search = 0;
 		parse_page(gwp,tempname,real_url_buf,level+1);
-		page_is_search = was_search;
 		return gwp->success ? 1 : 0;
 	}
 	log_out(gwp,"This is NOT a ZIP, PK3, PK7, DEH, BEX or WAD file. Ignoring it..." EOL EOL);
@@ -2795,7 +2767,7 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 	int              shorter[64];
 	int              longer[64];
 	int              nshorter, nlonger;
-	int              bn, li;
+	int              bn;
 
 	if (handle_zip_or_wad(gwp,fname,base_url))
 		return;
@@ -2811,37 +2783,7 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 		delete_hrefs(hrefs);
 		return;
 	}
-	for (i=0; i<countof(tgt); i++)
-		tgt[i] = NULL;
-
-	tgt[0] = target_zipname;
-	switch (target_type)
-	{
-		case REQ_ZIP:
-			break;
-		case REQ_PK3:
-			tgt[1] = target_pk3name;
-			break;
-		case REQ_PK7:
-			tgt[1] = target_pk7name;
-			break;
-		case REQ_WAD:
-			tgt[1] = target_wadname;
-			break;
-		case REQ_DEH:
-			tgt[1] = target_dehname;
-			break;
-		case REQ_BEX:
-			tgt[1] = target_bexname;
-			break;
-		case REQ_UNSPECIFIED:
-			tgt[1] = target_pk3name;
-			tgt[2] = target_pk7name;
-			tgt[3] = target_wadname;
-			tgt[4] = target_dehname;
-			tgt[5] = target_bexname;
-			break;
-	}
+	target_names(tgt, archive_types, countof(archive_types));
 
 	bn = (int)strlen(target_basename);
 	nshorter = 0;
@@ -2903,25 +2845,16 @@ static void parse_page(getwad_parms *gwp, const char *fname, const char *base_ur
 	   that directory names a file still wanted. One letter shorter comes
 	   before a longer name, so uacultr.zip is still tried ahead of a pack
 	   that merely starts with the basename. */
-	if (!gwp->success && !gwp->please_stop)
-	{
-		href_is_near = 1;
-		for (li=0; li<nshorter && !gwp->success && !gwp->please_stop; li++)
-			take_href(gwp, hrefs[shorter[li]], tempname, level);
-		for (li=0; li<nlonger && !gwp->success && !gwp->please_stop; li++)
-			take_href(gwp, hrefs[longer[li]], tempname, level);
-		href_is_near = 0;
-	}
+	try_near_links(gwp,hrefs,shorter,nshorter);
+	try_near_links(gwp,hrefs,longer,nlonger);
 	delete_hrefs(hrefs);
 	temp_remove(tempname);
 }
 
 /* A transport error or a rejected file leaves success false; only
    installation ends the search for the current name. */
-static void try_page(getwad_parms *gwp, char *page_url, int is_search)
+static void try_page(getwad_parms *gwp, const char *page_url)
 {
-	transfer_parms   tp;
-	inet_error_type  iet;
 	char             *tempname;
 
 	gwp->success = FALSE;
@@ -2932,31 +2865,8 @@ static void try_page(getwad_parms *gwp, char *page_url, int is_search)
 		log_out(gwp,"Cannot create temp filename" EOL);
 		return;
 	}
-	tp.first_bytes = TRUE;
-	tp.gwp         = gwp;
-	tp.f           = NULL;
-	tp.fd          = open(tempname, O_WRONLY|O_CREAT|O_TRUNC, 0666);
-	if (tp.fd < 0)
-	{
-		log_out(gwp,"Cannot open temp file" EOL);
-		temp_remove(tempname);
-		return;
-	}
-	SendMessage(gwp->hpb,PBM_SETPOS,0,0);
-	iet = inet_fetch(page_url, page_transfer, transfer_reset, page_status, 0, 0, NULL, &tp, TRANSFER_LIMIT, real_url_buf);
-	if (close(tp.fd))
-		iet = INETERR_CANNOTREAD;
-	tp.fd = -1;
-	if (iet!=INETERR_NOERROR || gwp->please_stop)
-	{
-		temp_remove(tempname);
-		log_rejected_candidate(gwp);
-		return;
-	}
-	/* The fetched URL no longer contains %s: the caller already substituted
-	   the filename. is_search is taken from the template, before that. */
-	page_is_search = is_search;
-	parse_page(gwp,tempname,real_url_buf,0);
+	if (fetch_page_file(gwp,page_url,tempname))
+		parse_page(gwp,tempname,real_url_buf,0);
 	temp_remove(tempname);
 }
 
@@ -3194,6 +3104,35 @@ static void get_master_search_list(getwad_parms *gwp)
 	}
 }
 
+/* Each directory needs one request; a search URL takes one per candidate.
+ * Two passes preserve source order without sorting a copy for every WAD. */
+static void try_sources(getwad_parms *gwp, char **pages, int count,
+                        const char **names, BOOL search)
+{
+	int i, j;
+	char page[MAX_HREF_SIZE+MAX_WADNAME+1+16];
+	for (i=0; i<count; i++)
+	{
+		const char *url = pages[i];
+		if (has_replaceable_param(url) != search)
+			continue;
+		for (j=0; names[j]; j++)
+		{
+			/* url_ok permits only %% and a single %s substitution. */
+			int len = snprintf(page,sizeof(page),url,names[j]);
+			if (len < 0 || (size_t)len >= sizeof(page))
+				continue;
+			if (!search && IS_FTP_URL(url) && url[strlen(url)-1]=='/')
+				strcpymax(page+len,names[j],sizeof(page)-len);
+			try_page(gwp,page);
+			if (gwp->success || gwp->please_stop)
+				return;
+			if (!search)
+				break;
+		}
+	}
+}
+
 static void back_work(void *pv)
 {
 	getwad_parms      *gwp;
@@ -3202,7 +3141,7 @@ static void back_work(void *pv)
 	int               i, nwads, nsuccess, j, npages;
 	char              *tempname,**hrefs, **spages;
 	const char        *tgt[REQ_TYPECOUNT];
-	char              search_page[MAX_HREF_SIZE+MAX_WADNAME+1+16], temp_spage[MAX_HREF_SIZE+MAX_WADNAME+1+16];
+	char              search_page[MAX_HREF_SIZE+MAX_WADNAME+1+16];
 	const char *google_page = google_url[0] ? google_url : google_url_default;
 	static const char *google_ignore[] = { ".google.com/", "/search?q=cache:", NULL };
 
@@ -3220,6 +3159,8 @@ static void back_work(void *pv)
 		strcpy(temp_dir,wad_dir);
 		read_params(temp_dir,TRUE);
 	}
+	spages = getwad_version == 1 ? predef : extras;
+	npages = getwad_version == 1 ? npredef : nextras;
 
 	if (!gwp->please_stop)
 	{
@@ -3251,153 +3192,15 @@ static void back_work(void *pv)
 					unlink(dest);
 			}
 #endif
-			if (getwad_version==1)
-			{
-				npages = npredef;
-				spages = predef;
-			}
-			else
-			{
-				/* One ordered list. read_params appends the master
-				   list after the extras, so a search stored as extra
-				   would otherwise run before a directory stored as
-				   master. Listings are collected first, searches after
-				   them. Google is not in this list; it runs last. */
-				static char *ordered[MAX_PREDEF];
-				int k, nlist = 0;
-				npages = 0;
-				for (k=0; k<nextras; k++)
-				{
-					if (has_replaceable_param(extras[k]))
-						continue;
-					if (nlist < MAX_PREDEF)
-						ordered[nlist++] = extras[k];
-				}
-				for (k=0; k<nextras; k++)
-				{
-					if (!has_replaceable_param(extras[k]))
-						continue;
-					if (nlist < MAX_PREDEF)
-						ordered[nlist++] = extras[k];
-				}
-				npages = nlist;
-				spages = ordered;
-			}
-
-			/* Directory listings first. A listing links the file by its
-			   exact name, so it is a short fetch. A search page (%s) is
-			   tried after every listing has missed: its filters are other
-			   pages, and walking them first is what keeps a file that is
-			   already in a directory from ever being reached. */
-			for (i=0; i<npages; i++)
-			{
-				if (has_replaceable_param(spages[i]))
-					continue;
-				for (j=0; j<countof(tgt); j++)
-					tgt[j] = NULL;
-
-				tgt[0] = target_zipname;
-				for (j=0; tgt[j]; j++)
-				{
-					strcpy(temp_spage, spages[i]);
-					if (IS_FTP_URL(temp_spage) &&
-					    temp_spage[strlen(temp_spage)-1]=='/' &&
-					    !has_replaceable_param(temp_spage))
-						strcat(temp_spage,"%s");
-					sprintf(search_page, temp_spage, tgt[j]);
-					try_page(gwp, search_page, 0);
-					if (gwp->success || gwp->please_stop)
-						goto GETOUT;
-				}
-			}
-
-			for (i=0; i<npages; i++)
-			{
-				if (!has_replaceable_param(spages[i]))
-					continue;
-				for (j=0; j<countof(tgt); j++)
-					tgt[j] = NULL;
-
-				tgt[0] = target_zipname;
-				if (has_replaceable_param(spages[i]))
-				{
-					switch (target_type)
-					{
-						case REQ_ZIP:
-							break;
-						case REQ_WAD:
-							tgt[1] = target_wadname;
-							break;
-						case REQ_PK3:
-							tgt[1] = target_pk3name;
-							break;
-						case REQ_PK7:
-							tgt[1] = target_pk7name;
-							break;
-						case REQ_DEH:
-							tgt[1] = target_dehname;
-							break;
-						case REQ_BEX:
-							tgt[1] = target_bexname;
-							break;
-						case REQ_UNSPECIFIED:
-							tgt[1] = target_wadname;
-							tgt[2] = target_pk3name;
-							tgt[3] = target_pk7name;
-							//tgt[4] = target_dehname;
-							//tgt[5] = target_bexname;
-							break;
-					}
-				}
-
-				for (j=0; tgt[j]; j++)
-				{
-					strcpy(temp_spage, spages[i]);
-					if (IS_FTP_URL(temp_spage) &&
-					    temp_spage[strlen(temp_spage)-1]=='/' &&
-					    !has_replaceable_param(temp_spage))
-						strcat(temp_spage,"%s");
-					sprintf(search_page, temp_spage, tgt[j]);
-					try_page(gwp, search_page, has_replaceable_param(spages[i]));
-					if (gwp->success || gwp->please_stop)
-						goto GETOUT;
-				}
-			}
-
+			target_names(tgt, search_types, countof(search_types));
+			try_sources(gwp,spages,npages,tgt,FALSE);
+			if (gwp->success || gwp->please_stop)
+				goto GETOUT;
+			try_sources(gwp,spages,npages,tgt,TRUE);
+			if (gwp->success || gwp->please_stop)
+				goto GETOUT;
 			if (use_google)
 			{
-				for (j=0; j<countof(tgt); j++)
-					tgt[j] = NULL;
-
-				tgt[0] = target_zipname;
-				switch (target_type)
-				{
-					case REQ_ZIP:
-						break;
-					case REQ_WAD:
-						tgt[1] = target_wadname;
-						break;
-					case REQ_PK3:
-						tgt[1] = target_pk3name;
-						break;
-					case REQ_PK7:
-						tgt[1] = target_pk7name;
-						break;
-					case REQ_DEH:
-						tgt[1] = target_dehname;
-						break;
-					case REQ_BEX:
-						tgt[1] = target_bexname;
-						break;
-					case REQ_UNSPECIFIED:
-						tgt[1] = target_wadname;
-						tgt[2] = target_pk3name;
-						tgt[3] = target_pk7name;
-						//tgt[4] = target_dehname;
-						//tgt[5] = target_bexname;
-						break;
-				}
-
 				for (j=0; tgt[j]; j++)
 				{
 					sprintf(search_page,google_page, tgt[j] );
@@ -3434,8 +3237,7 @@ static void back_work(void *pv)
 					if (!hrefs) continue;
 					for (i=0; hrefs[i]; i++)
 					{
-						/* A page found by the search engine is itself a search. */
-						try_page(gwp, hrefs[i], 1);
+						try_page(gwp, hrefs[i]);
 						if (gwp->success || gwp->please_stop)
 						{
 							delete_hrefs(hrefs);

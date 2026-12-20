@@ -48,21 +48,31 @@ def check(condition, message):
     print(f"ok  {message}")
 
 
-def check_self_update_tls(base, url, server, run, target, old, source, sums):
-    # Route the normal GitHub URLs to the loopback mirror. Only the selected
-    # release transfer fails; the real curl must fetch the API responses.
+def check_update_tls(base, url, server, run, target, old, source, sums, bindir):
+    # Route the normal GitHub URLs to loopback. Only the selected transfer
+    # fails. Record backoff instead of waiting through repeated outages.
+    sleep = base / "sleep"
+    sleep.write_text('#!/bin/sh\necho "$1" >>"$TMPDIR/delays"\n')
+    sleep.chmod(0o755)
     client = base / "curl"
     client.write_text(r'''#!/usr/bin/env bash
 set -euo pipefail
 args=("$@")
 url="${args[-1]}"
+if [[ "${url##*/}" == "$FAIL_ASSET" && "$url" != "$MIRROR/backup/"* ]]; then
+    echo "$url" >>"$TMPDIR/attempts"
+    if (( $(wc -l <"$TMPDIR/attempts") <= ${FAIL_COUNT:-99} )); then
+        if [[ "$*" == *'-w %{http_code}'* ]]; then printf 000; fi
+        exit "${FAIL_CODE:-35}"
+    fi
+fi
 case "$url" in
     https://api.github.com/repos/test/project/*)
         if [[ "$url" == */contents/* && "$*" != *'Accept: application/vnd.github.raw+json'* ]]; then exit 2; fi
         args[-1]="$MIRROR/api/${url#https://api.github.com/repos/test/project/}" ;;
     https://github.com/test/project/*)
-        if [[ "${url##*/}" == "$FAIL_ASSET" ]]; then exit "${FAIL_CODE:-35}"; fi
         args[-1]="$MIRROR/${url#https://github.com/test/project/}" ;;
+    "$MIRROR"/*) ;;
     *) exit 2 ;;
 esac
 exec "$REAL_CURL" "${args[@]}"
@@ -100,6 +110,123 @@ exec "$REAL_CURL" "${args[@]}"
     check(target.read_bytes() == source and backup.read_bytes() == old,
           "a TLS failure on the manager alone uses the downloaded manifest and tagged source")
 
+    prefix = sums.removesuffix("SHA256SUMS")
+    wad, stamp, ini = (bindir / name for name in ("getwad", "getwad.version", "getwad.ini"))
+    version_api = f"/api/contents/src/getwad/VERSION?ref={server.tag}"
+    ini_api = f"/api/contents/templates/getwad/getwad.ini?ref={server.tag}"
+    server.assets[version_api] = server.assets[prefix + stamp.name]
+    server.assets[ini_api] = server.assets[prefix + ini.name]
+    binary = server.assets[prefix + wad.name]
+    published = [{"name": p.name, "digest": "sha256:" + hashlib.sha256(server.assets[prefix + p.name]).hexdigest()}
+                 for p in (stamp, ini, wad)]
+    server.assets[FALLBACK] = server.assets[sums]
+    stamp.unlink()
+    run("update-getwad", [FALLBACK, prefix + stamp.name], FAIL_ASSET="latest", **github)
+    check(stamp.read_bytes() == server.assets[version_api], "API TLS failure selects a tag from the public manifest")
+    server.api_status = 403
+    log = run("update-getwad", [API, FALLBACK], FAIL_ASSET="latest", FAIL_COUNT="1", **github)
+    check("GitHub API returned 403" in log, "a TLS retry preserves the final HTTP status for quota handling")
+    server.api_status = 200
+    run("update-zserv", ["/upstream"], "ZDaemon downloads page", FAIL_ASSET="upstream", FAIL_COUNT="2",
+        RELEASE_MIRROR_BASE=url + "/backup", **github)
+    check((base / "delays").read_text().split() == ["1", "2"],
+          "ZDaemon retries TLS failures and stops at HTTP 404 without trying release mirrors")
+    check(not list(base.glob("tmp.*")), "a failed ZDaemon page download removes its temporary file")
+
+    stamp.write_bytes(b"0.0.1\n")
+    wad.write_bytes(b"previous binary")
+    ini.unlink()
+    for bad in ([], [published[-1]] * 2, [{"name": "getwad", "digest": "sha256:bad"}]):
+        server.published = published[:-1] + bad
+        run("update-getwad", [API], "invalid GitHub SHA256 digest for getwad", FAIL_ASSET="SHA256SUMS", **github)
+    check(stamp.read_bytes() == b"0.0.1\n" and wad.read_bytes() == b"previous binary" and not ini.exists(),
+          "missing, duplicate or invalid binary digests abort before staging GetWAD")
+
+    server.published = published
+    run("update-getwad", [API, version_api, prefix + "getwad", ini_api], FAIL_ASSET="SHA256SUMS", **github)
+    check(all(p.read_bytes() == server.assets[prefix + p.name] for p in (stamp, ini, wad)),
+          "GetWAD-only API fallback uses the tagged text files and the compiled release binary")
+    server.published = []
+    stamp.unlink()
+    ini.unlink()
+    server.assets[ini_api] = b"damaged"
+    run("update-getwad", [API, sums, version_api, ini_api], "SHA256 mismatch: getwad.ini", FAIL_ASSET=stamp.name, **github)
+    check(not ini.exists() and not stamp.exists(), "manifest checks still cover every tagged file after a TLS failure")
+    server.assets[ini_api] = server.assets[prefix + ini.name]
+
+    target.write_bytes(old)
+    backup.unlink()
+    wad.write_bytes(b"previous binary")
+    server.published = published + [{"name": MANAGER.name, "digest": "sha256:" + hashlib.sha256(source).hexdigest()}]
+    server.assets[prefix + "getwad"] = b"damaged"
+    run("update", [API, contents, version_api, prefix + "getwad"], "SHA256 mismatch: getwad", FAIL_ASSET="SHA256SUMS", **github)
+    check(target.read_bytes() == old and not backup.exists() and wad.read_bytes() == b"previous binary" and not stamp.exists(),
+          "combined API fallback checks the binary before replacing either component")
+    server.assets[prefix + "getwad"] = binary
+    run("update", [API, contents, version_api, prefix + "getwad", ini_api, "/upstream"],
+        "ZDaemon downloads page", FAIL_ASSET="SHA256SUMS", **github)
+    check(target.read_bytes() == source and backup.read_bytes() == old and wad.read_bytes() == binary,
+          "combined update resolves one tag through the API and reaches the engine update")
+
+    wad.write_bytes(b"previous binary")
+    run("update-getwad", [API, sums, prefix + "getwad"], FAIL_ASSET="getwad", FAIL_COUNT="4", **github)
+    check((base / "delays").read_text().split() == ["1", "2", "4", "8"] and wad.read_bytes() == binary,
+          "binary download recovers on attempt five with increasing delays")
+    wad.write_bytes(b"previous binary")
+    run("update-getwad", [API, sums], "Download failed", FAIL_ASSET="getwad", **github)
+    check(len((base / "attempts").read_text().splitlines()) == 6 and wad.read_bytes() == b"previous binary",
+          "a persistent TLS failure stops after six attempts and preserves the binary")
+
+    mirror = f"/backup/{server.tag}/getwad"
+    github["GETWAD_MIRROR_BASE"] = url + "/backup/"
+    run("update-getwad", [API, sums], "Download failed", FAIL_ASSET="getwad", FAIL_CODE="60", **github)
+    check(not (base / "delays").exists(), "a certificate failure stops immediately even with a mirror configured")
+    server.assets[mirror] = b"damaged"
+    run("update-getwad", [API, sums, mirror], "SHA256 mismatch: getwad", FAIL_ASSET="getwad", **github)
+    check(wad.read_bytes() == b"previous binary", "the mirror cannot replace the original release checksum")
+    server.assets[mirror] = binary
+    run("update-getwad", [API, sums, mirror], FAIL_ASSET="getwad", RELEASE_MIRROR_BASE=url + "/other", **github)
+    check(len((base / "attempts").read_text().splitlines()) == 3 and wad.read_bytes() == binary,
+          "the binary mirror takes precedence over the full mirror after three failures")
+
+    backup_prefix = f"/backup/{server.tag}/"
+    github.pop("GETWAD_MIRROR_BASE")
+    github["RELEASE_MIRROR_BASE"] = url + "/backup/"
+    for p in (target, stamp, ini, wad):
+        server.assets[backup_prefix + p.name] = server.assets[prefix + p.name]
+    target.write_bytes(old)
+    backup.unlink()
+    stamp.unlink()
+    wad.write_bytes(b"previous binary")
+    ini.unlink()
+    downloads = [backup_prefix + p.name for p in (target, stamp, wad, ini)]
+    server.assets[backup_prefix + ini.name] = b"damaged"
+    run("update", [API, sums, *downloads], "SHA256 mismatch: getwad.ini", FAIL_ASSET=target.name, **github)
+    check(target.read_bytes() == old and not backup.exists() and wad.read_bytes() == b"previous binary"
+          and not stamp.exists() and not ini.exists(), "a bad final mirror file stops the whole update")
+    server.assets[backup_prefix + ini.name] = server.assets[prefix + ini.name]
+    run("update", [API, *downloads, "/upstream"], "ZDaemon downloads page", FAIL_ASSET="SHA256SUMS", **github)
+    check(all(p.read_bytes() == server.assets[prefix + p.name] for p in (target, stamp, wad, ini)),
+          "the release mirror serves all changed files against independent API digests")
+    run("update", [API, sums, "/upstream"], "ZDaemon downloads page", FAIL_ASSET="none", **github)
+    check(not (base / "attempts").exists(), "a matching installation only needs the release metadata and manifest")
+
+    latest = "/backup/latest/SHA256SUMS"
+    primary = {"RELEASE_PRIMARY_BASE": url + "/backup/"}
+    server.assets[latest] = server.assets[sums]
+    target.write_bytes(old)
+    backup.unlink()
+    stamp.unlink()
+    wad.write_bytes(b"previous binary")
+    ini.unlink()
+    run("update", [latest, *downloads, "/upstream"], "ZDaemon downloads page", **primary)
+    check(backup.read_bytes() == old and all(p.read_bytes() == server.assets[prefix + p.name]
+                                          for p in (target, stamp, wad, ini)),
+          "a trusted primary selects one manifest and updates from the pinned directory without GitHub")
+    server.assets[latest] = server.assets[sums] * 2
+    run("update-self", [latest], "Could not determine the latest release", **primary)
+    check(target.read_bytes() == source, "an ambiguous primary manifest aborts without switching to GitHub")
+
 
 def main(binary):
     source = MANAGER.read_bytes()
@@ -125,10 +252,13 @@ def main(binary):
         env = {**os.environ, "HOME": temp, "TMPDIR": temp, "USERBIN": str(target.parent),
                "INSTALL_DIR": str(base / "data"), "GETWAD_API": url + "/api/releases",
                "GETWAD_DOWNLOAD_BASE": url + "/releases/download", "LATEST_BASE": url + "/releases/latest/download",
+               "GETWAD_MIRROR_BASE": "", "RELEASE_MIRROR_BASE": "", "RELEASE_PRIMARY_BASE": "",
                "ZSERV_DOWNLOADS_URL": url + "/upstream", "no_proxy": "127.0.0.1"}
 
         def run(action, requests, failure="", **settings):
             server.requests.clear()
+            for name in ("delays", "attempts"):
+                (base / name).unlink(missing_ok=True)
             result = subprocess.run([MANAGER, action], cwd=base, env={**env, **settings},
                                     capture_output=True, text=True, timeout=20)
             if server.requests != requests or result.returncode != int(bool(failure)) or failure not in result.stderr:
@@ -243,7 +373,7 @@ def main(binary):
             run("update", [API, sums, manager, prefix + "getwad", "/upstream"], "ZDaemon downloads page")
             check(target.read_bytes() == source and wad.read_bytes() == binary.read_bytes(),
                   "combined update resolves one tag and one manifest before the separate engine check")
-            check_self_update_tls(base, url, server, run, target, old, source, sums)
+            check_update_tls(base, url, server, run, target, old, source, sums, bindir)
         finally:
             server.shutdown()
             thread.join()

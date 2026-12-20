@@ -154,48 +154,44 @@ def read_slot_file(path):
 
 def list_slots():
     directory = os.path.join(WEB_CFG, "slots")
-    found = []
     if not os.path.isdir(directory):
-        return found
-    for name in sorted(os.listdir(directory)):
-        path = os.path.join(directory, name)
-        if os.path.islink(path) or not os.path.isfile(path) or not safe_name(name):
-            continue
-        try:
-            found.append(read_slot_file(path))
-        except (OSError, ValueError):
-            continue
-    return found
+        return []
+    slots = (slot_by_name(name) for name in sorted(os.listdir(directory)))
+    return [slot for slot in slots if slot is not None]
 
 
 def slot_by_name(name):
     if not safe_name(name):
         return None
-    for slot in list_slots():
-        if slot["name"] == name:
-            return slot
-    return None
+    path = os.path.join(WEB_CFG, "slots", name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        return read_slot_file(path)
+    except (OSError, ValueError):
+        return None
+
+
+def cfg_entries(path):
+    """Read key/value lines in order, including repeated addmap entries."""
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            parts = raw.split("//", 1)[0].split(None, 1)
+            if len(parts) == 2:
+                yield parts[0], parts[1].strip().strip('"')
 
 
 def template_defaults():
     defaults = {**dict.fromkeys(MASK_NAMES, "0"), "gametype": "0", "__iwad__": "freedoom2.wad", "__pwads__": ""}
     maps = []
     path = os.path.join(WEB_CFG, "template.cfg")
-    with open(path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.split("//", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("addmap "):
-                maps.append(line.split(None, 1)[1].strip().strip('"'))
-                continue
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                key, value = parts
-                if key in TEMPLATE_FIELDS:
-                    defaults[key] = value.strip().strip('"')
-                elif key in ("iwad", "pwads"):
-                    defaults[f"__{key}__"] = value.strip().strip('"')
+    for key, value in cfg_entries(path):
+        if key == "addmap":
+            maps.append(value)
+        elif key in TEMPLATE_FIELDS:
+            defaults[key] = value
+        elif key in ("iwad", "pwads"):
+            defaults[f"__{key}__"] = value
     defaults["__maps__"] = maps or ["map01"]
     return defaults
 
@@ -406,7 +402,7 @@ def read_note(name):
 def manager_web(action, name):
     """The manager fetches wads and owns the session. A name that is not a
     directory under run/web is refused there, so cfg/ cannot be started."""
-    if not safe_name(name) or not slot_by_name(name):
+    if not slot_by_name(name):
         return False, ""
     env = {**os.environ, "INSTALL_DIR": INSTALL_DIR, "WEBDIR": WEB_RUN,
            "WEB_CFG": WEB_CFG, "WADDIR": WADDIR, "ZSERV_BIN": ZSERV_BIN,
@@ -492,8 +488,6 @@ def redact_line(line):
 
 
 def console_text(name):
-    if not slot_by_name(name):
-        return ""
     ok, raw = manager_web("console", name)
     if not ok:
         return ""
@@ -532,13 +526,11 @@ def idle_pass(snapshot_text, now=None):
     A missing answer leaves the slot alone. Returns the names stopped."""
     now = time.time() if now is None else now
     stopped = []
-    running = {slot["name"]: slot for slot in list_slots()}
+    running = {slot["name"]: slot for slot in list_slots() if session_running(slot["name"])}
     for name in list(IDLE_SINCE):
-        if name not in running or not session_running(name):
+        if name not in running:
             IDLE_SINCE.pop(name, None)
     for slot in running.values():
-        if not session_running(slot["name"]):
-            continue
         humans = human_players(snapshot_text, slot["port"])
         if humans is None:
             continue
@@ -564,14 +556,12 @@ def saved_masks(slot, defaults):
     values = {name: defaults[name] for name in MASK_NAMES}
     path = os.path.join(WEB_RUN, slot["name"], slot["name"] + ".cfg")
     if os.path.isfile(path):
-        with open(path, encoding="utf-8") as fh:
-            for raw in fh:
-                parts = raw.split("//", 1)[0].strip().split(None, 1)
-                if len(parts) == 2 and parts[0] in values:
-                    value = parts[1].strip('"')
-                    if re.fullmatch(r"-[0-9]{1,10}", value) and -(1 << 31) <= int(value) < 0:
-                        value = str(int(value) & MAX_MASK)
-                    values[parts[0]] = value
+        for key, value in cfg_entries(path):
+            if key not in values:
+                continue
+            if re.fullmatch(r"-[0-9]{1,10}", value) and -(1 << 31) <= int(value) < 0:
+                value = str(int(value) & MAX_MASK)
+            values[key] = value
     return values
 
 

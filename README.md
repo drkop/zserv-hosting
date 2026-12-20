@@ -103,23 +103,26 @@ zserv_manager.sh help
 
 `start`, `stop` and `restart` go to the daemon over `run/manager.sock`. The daemon applies one command at a time, so a cron check and a command you type cannot start the same server twice. If the daemon is not running, the command starts it and then sends the request. `daemon start` while one is already running does nothing. The second argument of `start`, `stop` and `restart` is the server directory, or `--all`.
 
-`start` and `restart` return as soon as the daemon has accepted the request. The daemon then takes servers one at a time: it fetches that server's wads, starts it or records that the wads were not found, and only then moves to the next name. `status` shows that on the server's own line:
+`start` and `restart` return as soon as the daemon has accepted the request. The daemon fetches the WADs and checks the port for one server at a time. Follow each launch on that server's `status` line:
 
 ```text
 ⏳ downloading wads
 🟢 running (tmux)
 🔴 wads not found
+🔴 port unavailable
 ⚪ waiting
 ⏳ starting
 ```
 
-The number after the name is that server's `-port`. Both `status` and `daemon status` show WAD progress above the list while the daemon fetches files. When the fetch finishes, follow the launch on the server's own line. `waiting` is a server still in the queue. `wads not found` means that server's files are not in `wads/` yet. The daemon tries that server again on a later pass, and the other servers are started in the meantime. A server that is already up stays up when the daemon is restarted.
+The number after the name is the server's `-port`. Both `status` and `daemon status` show WAD progress above the list. `waiting` means the server is still in the queue. For `wads not found`, check the missing files in `wads/`. For `port unavailable`, choose a port free on both TCP and UDP in the server's `.rsp` file. The daemon continues with other servers and retries failed launches on a later pass. A running server stays up when the daemon restarts.
 
 `getwad` is given every missing name for that server at once. It reads a zip's directory before downloading it, and one download installs every requested member that archive holds. Its log names each file it installed and each file it did not find. The summary after that is the files still missing from `wads/`.
 
-`update` selects one GitHub release for the manager and GetWAD. The manager compares installed files with that release's `SHA256SUMS` and verifies each download before replacing files. `update-self` refreshes the manager alone, including a changed script with the same version. Keep local settings in the environment. The previous script is saved as `zserv_manager.sh.<old>`; a version change restarts a running daemon and keeps its server sessions.
+`update` selects one release for the manager and GetWAD. The manager compares installed files with that release's `SHA256SUMS` and verifies each download before replacing files. `update-self` refreshes the manager alone, including a changed script with the same version. Keep local settings in the environment. The previous script is saved as `zserv_manager.sh.<old>`; a version change restarts a running daemon and keeps its server sessions.
 
-If the GitHub release download repeatedly fails during the TLS handshake (`curl: (35)`), `update-self` uses the GitHub API to read the manager from the selected tag. It checks the script against `SHA256SUMS` or, if that download also failed during the handshake, the published asset's SHA-256 digest from the API.
+The manager and release installer retry connection failures, including TLS handshake failures (`curl: (35)`), and interrupted transfers with increasing delays. This also applies to ZDaemon, FreeDoom and Blasphemer downloads.
+
+By default, `update`, `update-self` and `update-getwad` use GitHub's API to select a release. If the API hits its rate limit or the connection repeatedly fails, the manager reads the tag from the latest `SHA256SUMS` instead. If the release server is unreachable, the API can supply checksums and source files from the selected tag. The compiled `getwad` gets up to six attempts when it has no [mirror](#release-mirror).
 
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
@@ -268,8 +271,27 @@ For checkout-only web testing, use the [web setup guide](docs/web-development.md
 | `CONFIG_SETTLE` | `3` seconds a config edit must sit still |
 | `LOG_DEBUG` | unset. Set to `1` to also log checks that changed nothing |
 | `GETWAD_REPO` | `drkop/zserv-hosting` |
-| `GETWAD_DOWNLOAD_BASE` | `https://github.com/<GETWAD_REPO>/releases/download`; for a mirror, supply the directory containing the `vX.Y.Z` directories |
+| `GETWAD_DOWNLOAD_BASE` | `https://github.com/<GETWAD_REPO>/releases/download`; trusted primary for release files and checksums |
+| `RELEASE_PRIMARY_BASE` | unset; [trusted release mirror](#release-mirror) for version selection, checksums and files instead of GitHub |
+| `RELEASE_MIRROR_BASE` | unset; [fallback for the whole release](#release-mirror) |
+| `GETWAD_MIRROR_BASE` | unset; overrides `RELEASE_MIRROR_BASE` for the `getwad` binary only |
 | `ZSERV_DOWNLOADS_URL` | the ZDaemon downloads page |
+
+## Release mirror
+
+Publish the complete output of `scripts/package-release.sh` under `vX.Y.Z/` on your mirror. Use the same files as the GitHub release, including the packaged installer, public `SHA256SUMS`, archive and licenses. Check them with `sha256sum -c SHA256SUMS` before pointing `latest/` at that directory.
+
+For **fallback downloads**, export `RELEASE_MIRROR_BASE` with the parent URL. After three failed connections the installer and manager can fetch the remaining files from the mirror. They still check each file against the primary manifest or GitHub's published digests.
+
+For **installation and updates without GitHub**, use `RELEASE_PRIMARY_BASE` only with a server you trust to supply executable code and checksums. Replace the example URL and run in an empty directory:
+
+```bash
+export RELEASE_PRIMARY_BASE=https://example.org/zserv-hosting
+curl -fsSL "$RELEASE_PRIMARY_BASE/latest/zserv_manager_install.sh" -o zserv_manager_install.sh &&
+    bash ./zserv_manager_install.sh
+```
+
+Use the same environment variable for subsequent updates, including in cron. The manager reads `latest/SHA256SUMS` once and downloads from the versioned directory. You can also unpack `zserv-hosting-vX.Y.Z.tar.gz` from the mirror and run the enclosed installer. The engine comes from ZDaemon and the manager fetches WADs at server startup.
 
 ## Cutting a release
 

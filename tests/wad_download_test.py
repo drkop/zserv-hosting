@@ -50,6 +50,9 @@ class Mirror(BaseHTTPRequestHandler):
         if mode == "missing":
             self.send_error(404)
             return
+        if mode == "short-once":
+            self.server.routes[self.path] = (data, "ok")
+            data, mode = data[:4096], "short"
         if mode == "silent":
             self.server.release.wait(45)
             return
@@ -196,6 +199,19 @@ def main(binary):
             run([getwad, "-d", dest, name], 0, "GetWAD advances from a failed listing to a search source")
             check(mirror.requests == [pages[0], first, "/search/search-fallback.zip", f"/search/{name}"],
                   "both search templates and directory sources are tried")
+            # An extra search listed before a master directory still comes
+            # second. A duplicate master URL should be visited only once.
+            (base / "getwad.ini").write_text(
+                "[Options]\nuse_google=0\nenable_ftp=0\nrefresh_master=0\n"
+                f"nextra=1\nextra000={url}/query/%s\nnmaster=2\n"
+                f"master000={url}/listing\nmaster001={url}/listing\n")
+            mirror.routes["/listing"] = (b"empty listing", "ok")
+            for name, extensions in (("unknown", ["zip", "wad", "pk3", "pk7"]),
+                                     ("unknown.zip", ["zip"]), ("unknown.deh", ["zip", "deh"])):
+                mirror.requests.clear()
+                run([getwad, "-d", dest, name], 2, f"no false match for {name}")
+                check(mirror.requests == ["/listing"] + [f"/query/unknown.{ext}" for ext in extensions],
+                      f"source and target preference for {name}")
             sources("/index.html")
 
         def verify_timeout():
@@ -263,11 +279,15 @@ def main(binary):
             run([MANAGER, "daemon", "stop"], 0, "manager also clears abandoned standalone GetWAD staging")
 
             select("-iwad freedoom2.wad")
+            mirror.requests.clear()
             mirror.routes["/free.zip"] = (FREE[:-8], "short")
             run(fetch, 1, "manager rejects a short FreeDoom archive")
+            check(mirror.requests == ["/free.zip"] * 3, "interrupted archive downloads stop after three attempts")
             check(contents("freedoom2.wad") is None, "no partial FreeDoom installed")
+            mirror.requests.clear()
             mirror.routes["/free.zip"] = (archive(**{"freedoom-0.12.1/freedoom2.wad": DATA[:-16]}), "ok")
             run(fetch, 1, "manager rejects an invalid FreeDoom member")
+            check(mirror.requests == ["/free.zip"], "invalid archive contents do not trigger transport retries")
             for signum in (signal.SIGTERM, signal.SIGKILL):
                 mirror.routes["/free.zip"] = (FREE, "hold")
                 interrupt(fetch, signum, ".zserv-wad-download", "freedoom2.wad")
@@ -276,10 +296,12 @@ def main(binary):
 
             # Test a recovery without an explicit stop between the two runs.
             interrupt(fetch, signal.SIGKILL, ".zserv-wad-download", "freedoom2.wad")
-            mirror.routes["/free.zip"] = (FREE, "ok")
+            mirror.requests.clear()
+            mirror.routes["/free.zip"] = (FREE, "short-once")
             link("sample.zip", ZIP)
             select("-iwad freedoom2.wad", "sample.wad")
             run(fetch, 0, "manager recovers after KILL and fetches IWAD and optional WAD")
+            check(mirror.requests.count("/free.zip") == 2, "FreeDoom recovers from an interrupted transfer in one command")
             check(contents("freedoom2.wad") == DATA and contents("sample.wad") == DATA,
                   "only complete files appear in the final directory")
             check(not (dest / "freedoom2.wad.partial").exists(), "no legacy partial file was published")
@@ -322,9 +344,41 @@ def main(binary):
             mirror.routes["/blasphem.zip"] = (BLASPHEMER[:-8], "short")
             run(fetch, 1, "manager rejects a short Blasphemer archive")
             check(contents("blasphem.wad") is None, "no partial Blasphemer installed")
-            mirror.routes["/blasphem.zip"] = (BLASPHEMER, "ok")
+            mirror.requests.clear()
+            mirror.routes["/blasphem.zip"] = (BLASPHEMER, "short-once")
             run(fetch, 0, "manager retries and installs Blasphemer")
+            check(mirror.requests == ["/blasphem.zip"] * 2, "Blasphemer retries only the interrupted archive")
             check(contents("blasphem.wad") == DATA, "Blasphemer uses the direct archive path")
+            env["BLASPHEMER_VERSION"] = "test-upgrade"
+            mirror.routes["/blasphem.zip"] = (archive(**{"blasphem.wad": data2}), "ok")
+            run(fetch, 0, "Blasphemer uses the same managed IWAD upgrade path as FreeDoom")
+            check(contents("blasphem.wad") == data2 and contents(".blasphem.wad.version") == b"test-upgrade\n",
+                  "the installed Blasphemer member and its version agree")
+            (dest / ".blasphem.wad.version").unlink()
+            env["BLASPHEMER_VERSION"] = "another-version"
+            mirror.requests.clear()
+            run(fetch, 0, "a valid unstamped IWAD is operator-managed")
+            check(not mirror.requests and contents("blasphem.wad") == data2, "no download replaces an unstamped IWAD")
+            select('-iwad doom.wad -file freedoom1.wad freedm.wad', 'doom1.wad freedm.wad')
+            mirror.routes["/free.zip"] = (archive(**{"freedoom-test-upgrade/freedoom1.wad": DATA,
+                                                      "freedoom-test-upgrade/freedm.wad": data2}), "ok")
+            run(fetch, 0, "one archive covers aliases and direct FreeDoom names")
+            check(mirror.requests == ["/free.zip"] and contents("freedm.wad") == data2
+                  and all(os.path.samefile(dest / name, dest / "freedoom1.wad") for name in ("doom.wad", "doom1.wad")),
+                  "Doom aliases and FreeDM share a transfer but keep separate contents")
+            mirror.requests.clear()
+            (cfg / "test.rsp").write_text('-iwadfreedoom2.wad -file "a.wad" dir/b.wad -port 10777 # skip.wad\n'
+                                          '-filec.wad // ignored.wad')
+            (cfg / "test.cfg").write_text('set optional_wads "b.wad d.wad" // skip.wad\noptional_wads "d.wad"')
+            names = ["a.wad", "b.wad", "c.wad", "d.wad"]
+            mirror.routes["/index.html"] = ("".join(f'<a href="./{name}">link</a>' for name in names).encode(), "ok")
+            for name in names:
+                mirror.routes["/" + name] = (DATA, "ok")
+            run(fetch, 0, "mixed RSP flags, comments and optional names resolve to files only")
+            check([p for p in mirror.requests if p.endswith(".wad")] == ["/" + n for n in names],
+                  "WADs from the RSP and config use first occurrence order without duplicates")
+            status = run([MANAGER, "status"], 0, "read a port following -file on the same line")
+            check("test  10777" in status.stderr, "port and WAD readers agree on mixed switches")
             verify_failover()
             verify_timeout()
         finally:

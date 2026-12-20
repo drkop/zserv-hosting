@@ -79,6 +79,20 @@ def test_slots_ignore_cfg():
     check("only admin slots", names == ["slot1"])
     check("pain is not a slot", web.slot_by_name("pain") is None)
     check("path is not a slot", web.slot_by_name("../cfg/pain") is None)
+    slots = Path(web.WEB_CFG, "slots")
+    (slots / "invalid").write_text("port = 99999\n")
+    (slots / "other").write_text("port = 11667\n")
+    (slots / "linked").symlink_to(slots / "other")
+    try:
+        check("listed and requested slots apply the same file and port checks",
+              [s["name"] for s in web.list_slots()] == ["other", "slot1"]
+              and web.slot_by_name("invalid") is None and web.slot_by_name("linked") is None)
+        with patch.object(web, "read_slot_file", wraps=web.read_slot_file) as read:
+            check("a named lookup reads just its slot", web.slot_by_name("slot1")["port"] == 11666
+                  and read.call_count == 1)
+    finally:
+        for name in ("invalid", "other", "linked"):
+            (slots / name).unlink()
 
 
 def test_assemble_rejects():
@@ -118,6 +132,10 @@ def test_assemble_rejects():
     values, _, _, _, errors = web.fields_from_body({**slot, "gametype": "4"}, {"dmflags": "0", "gametype": "9"})
     check("administrator can select a mode for each slot", not errors and values["gametype"] == "4")
     check("missing inputs preserve saved masks", values["dmflags2"] == "32768" and values["dmflags3"] == "4294967295")
+    cfg_path = Path(directory, "slot1.cfg")
+    cfg_path.write_text('dmflags "10"  // first\n dmflags\t"-1" // last\n')
+    check("saved masks use the last uncommented value", web.saved_masks(slot, web.template_defaults())["dmflags"] == "4294967295")
+    cfg_path.write_text(cfg)
 
 
 def test_captcha():

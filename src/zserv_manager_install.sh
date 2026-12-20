@@ -32,29 +32,12 @@
 set -euo pipefail
 umask 077
 
-INSTALL_DIR="${INSTALL_DIR:-${HOME}/zserv-hosting}"
-BINDIR="${BINDIR:-${INSTALL_DIR}/bin}"
-CFGDIR="${CFGDIR:-${INSTALL_DIR}/cfg}"
-WADDIR="${WADDIR:-${INSTALL_DIR}/wads}"
-LOGDIR="${LOGDIR:-${INSTALL_DIR}/logs}"
-RUNDIR="${RUNDIR:-${INSTALL_DIR}/run}"
-USERBIN="${USERBIN:-${HOME}/bin}"
-GETWAD_REPO="${GETWAD_REPO:-drkop/zserv-hosting}"
 RELEASE_TAG=""
-GETWAD_DOWNLOAD_BASE="${GETWAD_DOWNLOAD_BASE:-https://github.com/${GETWAD_REPO}/releases/download}"
-MANAGER_NAME="zserv_manager.sh"
-INSTALLER_NAME="zserv_manager_install.sh"
 CRON_MARK_BEGIN="# BEGIN zserv-hosting"
 CRON_MARK_END="# END zserv-hosting"
-ZSERV_BIN="${ZSERV_BIN:-${BINDIR}/zserv}"
-GETWAD_BIN="${GETWAD_BIN:-${BINDIR}/getwad}"
 
 die() { echo "❌ $*" >&2; exit 1; }
 info() { echo "$*" >&2; }
-
-need_cmd() {
-    command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
-}
 
 # Resolve the installer independently of the caller's working directory.
 script_root() {
@@ -74,7 +57,7 @@ checkout_root() {
     root="${dir%/src}"
     # The release's getwad is a file, while the checkout has a source directory.
     [[ -d "$dir/getwad" || ( ! -f "$dir/getwad" && -d "$root/templates" ) ]] || return 0
-    [[ -f "$root/src/$MANAGER_NAME" && -f "$root/src/getwad/Makefile" &&
+    [[ -f "$root/src/zserv_manager.sh" && -f "$root/src/getwad/Makefile" &&
         -f "$root/src/getwad/src/getwad.c" && -f "$root/src/getwad/VERSION" &&
         -f "$root/templates/server/template.cfg" && -f "$root/templates/server/template.rsp" &&
         -f "$root/examples/servers/coop/coop.cfg" && -f "$root/examples/servers/coop/coop.rsp" &&
@@ -83,10 +66,6 @@ checkout_root() {
 }
 
 # RELEASE_HELPERS
-
-fetch_release_asset() {
-    release_download "$RELEASE_BASE/$1" "$RELEASE_STAGE/$1"
-}
 
 ensure_user_path() {
     local profile marker
@@ -112,7 +91,6 @@ install_crontab() {
     local target current filtered tmp
     target="$1"
     current=""
-    need_cmd crontab
     current="$(crontab -l 2>/dev/null || true)"
     filtered="$(printf '%s\n' "$current" | awk -v begin="$CRON_MARK_BEGIN" -v end="$CRON_MARK_END" '
         $0 == begin { skip = 1; next }
@@ -150,8 +128,7 @@ EOF
 # has no sources and downloads the static binary from the release.
 build_getwad_from_tree() {
     local root="$1" tmp
-    need_cmd make
-    need_cmd cc
+    need_cmd make cc
     info "🛠️  Building getwad from ${root}/src/getwad"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/zserv-getwad-build.XXXXXX")"
     if ! make -C "$tmp" -f "$root/src/getwad/Makefile" ||
@@ -160,11 +137,11 @@ build_getwad_from_tree() {
         die "getwad failed to build or install. Check the destination and install a C compiler, make, libcurl and the zlib headers."
     fi
     rm -rf -- "$tmp"
-    local ini="$BINDIR/getwad.ini" baseline="$BINDIR/.getwad.ini.sha256"
-    if [[ ! -L "$ini" ]] && { [[ ! -s "$ini" ]] ||
-        [[ -s "$baseline" && "$(sha256sum <"$ini" | awk '{print $1}')" == "$(cat "$baseline")" ]]; }; then
+    local ini="$BINDIR/getwad.ini" baseline="$BINDIR/.getwad.ini.sha256" saved=""
+    [[ ! -s "$baseline" ]] || saved="$(cat "$baseline")"
+    if ! getwad_ini_is_local "$ini" "$saved"; then
         install -m 644 "$root/templates/getwad/getwad.ini" "$ini"
-        sha256sum <"$ini" | awk '{print $1}' >"$baseline"
+        sha256_file "$ini" >"$baseline"
     fi
     install -m 644 "$root/src/getwad/VERSION" "${BINDIR}/getwad.version"
     info "✅ getwad built from the checkout at ${GETWAD_BIN}"
@@ -191,24 +168,6 @@ place_server_sample() {
     done
 }
 
-# True when the first version is strictly newer. Compared as versions, so
-# 2.9.10 sorts above 2.9.9. An empty installed version is not newer.
-version_gt() {
-    local winner
-    [[ -n "$1" && -n "$2" ]] || return 1
-    winner="$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)"
-    [[ "$winner" == "$1" && "$1" != "$2" ]]
-}
-
-# MANAGER_VERSION= from a manager script. Empty when the line is absent.
-manager_version_of() {
-    local file="$1" found=""
-    [[ -f "$file" ]] || return 1
-    found="$(grep -m1 -E '^MANAGER_VERSION=' "$file" | cut -d= -f2- | tr -d "'\"[:space:]")"
-    [[ -n "$found" ]] || return 1
-    printf '%s\n' "$found"
-}
-
 # Obtain every required release file before modifying the installation.
 prepare_release() {
     local target="$1" force="$2" sample ext asset
@@ -229,48 +188,35 @@ prepare_release() {
     stage_getwad
 }
 
-# The running daemon loaded the previous script. After a version change, stop
-# it and start the file just installed. Same version: leave the process. No
-# daemon: do not start one. Server sessions are not this process.
-restart_daemon_if_version_changed() {
-    local target="$1" previous="$2" now="" was_up=0
-    [[ "$previous" != "-" ]] || return 0
-    now="$(manager_version_of "$target" || true)"
-    [[ -n "$now" && "$now" != "$previous" ]] || return 0
-    # Recorded before stop, which removes the pid file and the socket.
-    if [[ -S "${RUNDIR}/manager.sock" || -f "${RUNDIR}/manager.pid" ]]; then
-        was_up=1
-    fi
-    (( was_up )) || return 0
-    info "🔁 Manager ${previous} → ${now}, restarting the daemon"
-    INSTALL_DIR="$INSTALL_DIR" USERBIN="$USERBIN" "$target" daemon stop || return 1
-    INSTALL_DIR="$INSTALL_DIR" USERBIN="$USERBIN" "$target" daemon start
-}
-
 install_all() {
-    local force="${1:-}" dir root templates coop_dir target="$USERBIN/$MANAGER_NAME"
+    local force="${1:-}" dir root templates coop_dir target
     local previous="-" have="" offered="" checkout_manager="" replace=0
     case "$force" in
         ""|--force) ;;
         *) die "Unknown option: ${force} (expected --force)" ;;
     esac
-    for cmd in curl tar strings crontab install mkdir cp chmod mv sha256sum; do
-        need_cmd "$cmd"
-    done
-    if [[ -f "$target" ]]; then
-        previous="$(manager_version_of "$target" || true)"
-        [[ "$previous" =~ ^[0-9]+([.][0-9]+)*$ ]] || previous="-"
-    fi
     dir="$(script_root)"
     if [[ -z "$RELEASE_TAG" ]]; then
         root="$(checkout_root "$dir")"
         [[ -n "$root" ]] || die "Run this source installer from a checkout or use the GitHub release installer."
+        checkout_manager="$root/src/zserv_manager.sh"
+        bash -n "$checkout_manager" || die "Invalid manager script"
+        # Only the source installer imports from the checkout. The release
+        # installer already contains the same helpers, even over stdin.
+        # shellcheck source=zserv_manager.sh
+        source "$checkout_manager"
+    fi
+    need_cmd curl tar strings crontab install mkdir cp chmod mv sha256sum python3
+    target="$(manager_path)"
+    if [[ -f "$target" ]]; then
+        previous="$(manager_version_of "$target" || true)"
+        [[ "$previous" =~ ^[0-9]+([.][0-9]+)*$ ]] || previous="-"
+    fi
+    if [[ -z "$RELEASE_TAG" ]]; then
         info "🛠️  Installing from the checkout at $root"
         templates="$root/templates/server"
         coop_dir="$root/examples/servers/coop"
-        checkout_manager="$root/src/$MANAGER_NAME"
         manager_version_of "$checkout_manager" >/dev/null || die "Invalid manager in $root/src"
-        bash -n "$checkout_manager" || die "Invalid manager script"
         if ! cmp -s -- "$checkout_manager" "$target"; then
             [[ ! -f "$target" || "$force" == --force ]] || die "A different script is already at $target. Re-run with --force."
             replace=1

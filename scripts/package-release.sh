@@ -37,10 +37,12 @@ mkdir -- "$stage"
 
 # Keep the public asset basenames stable for existing update clients.
 install -m 755 "$root/src/zserv_manager.sh" "$stage/"
-# Both published commands must work as single files. Keep the download and
-# verification code in one place, and pin the installer before hashing it.
-sed -n '/^# BEGIN release helpers$/,/^# END release helpers$/p' "$stage/zserv_manager.sh" >"$tmp/helpers"
-grep -qx '# END release helpers' "$tmp/helpers"
+# Both published commands must work as single files. Include the same defaults,
+# version checks and release helpers, then pin the installer before hashing it.
+for block in installation release; do
+    sed -n "/^# BEGIN $block helpers\$/,/^# END $block helpers\$/p" "$stage/zserv_manager.sh" >>"$tmp/helpers"
+    grep -qx "# END $block helpers" "$tmp/helpers"
+done
 installer="$stage/zserv_manager_install.sh"
 sed -e "s/^RELEASE_TAG=\"\"$/RELEASE_TAG=\"$tag\"/" \
     -e "/^# RELEASE_HELPERS\$/r $tmp/helpers" "$root/src/zserv_manager_install.sh" >"$installer"

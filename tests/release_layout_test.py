@@ -46,12 +46,42 @@ def main(binary):
         require(names == set(sources) | {archive_name, "SHA256SUMS"},
                 "the release contains only the core allow-list")
         manager = sources["zserv_manager.sh"].read_bytes()
-        helpers = re.search(rb"^# BEGIN release helpers\n.*?^# END release helpers$", manager, re.M | re.S)[0]
+        # Bash may resolve a bare script name through PATH. It must still
+        # run the command, whereas a checkout import only loads the helpers.
+        env = {**os.environ, "HOME": temp, "RUNDIR": str(work / "run"),
+               "PATH": f"{ROOT / 'src'}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", "zserv_manager.sh", "help"], env=env, cwd=work,
+                                check=True, capture_output=True, text=True)
+        require(result.stdout.startswith(f"zserv-hosting {version}\n") and not result.stderr,
+                "the manager runs normally when Bash finds it on PATH")
+        subprocess.run(["bash", "-ec", '''
+            umask 022
+            trap : EXIT
+            before=$(trap -p EXIT)
+            source "$1"
+            test "$(trap -p EXIT)" = "$before"
+            test "$(umask)" = 0022
+            test "$(manager_version_of "$1")" = "$2"
+            version_gt 2.9.10 2.9.9
+            if version_gt 2.9.9 2.9.10 || version_gt 2.9.9 2.9.9 || version_gt 2.9.9 ""; then exit 1; fi
+            mkdir -p "$RUNDIR"
+            echo "$$" >"$DAEMON_PID"
+            daemon_pid_alive
+            if daemon_present; then exit 1; fi
+        ''', "bash", sources["zserv_manager.sh"], version], env=env, cwd=work, check=True)
+        require(not (work / "run/manager.sock").exists(),
+                "the shared helpers preserve traps and umask and reject a live PID without a socket")
+        helpers = b"".join(re.search(rb"^# BEGIN " + block + rb" helpers\n.*?^# END " + block + rb" helpers\n",
+                                     manager, re.M | re.S)[0] for block in (b"installation", b"release"))
         for name, source in sources.items():
             expected = source.read_bytes()
             if name == "zserv_manager_install.sh":
                 expected = expected.replace(b'RELEASE_TAG=""', f'RELEASE_TAG="{tag}"'.encode(), 1)
-                expected = expected.replace(b'# RELEASE_HELPERS\n', b'# RELEASE_HELPERS\n' + helpers + b'\n', 1)
+                expected = expected.replace(b'# RELEASE_HELPERS\n', b'# RELEASE_HELPERS\n' + helpers, 1)
+                require(all(expected.count(b"\n" + fn + b"() {") == 1 for fn in
+                            (b"need_cmd", b"manager_version_of", b"version_gt", b"sha256_file", b"getwad_ini_is_local",
+                             b"restart_daemon_if_version_changed", b"download_file")),
+                        "the standalone installer has one copy of each shared helper")
                 require(expected.count(f'RELEASE_TAG="{tag}"'.encode()) == 1,
                         "installer is pinned to the manager tag")
             require((output / name).read_bytes() == expected, f"{name} matches its source")
