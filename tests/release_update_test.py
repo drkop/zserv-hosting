@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ class Mirror(BaseHTTPRequestHandler):
             if self.server.api_status != 200:
                 self.send_error(self.server.api_status)
                 return
-            data = json.dumps({"tag_name": self.server.tag}).encode()
+            data = json.dumps({"tag_name": self.server.tag, "assets": self.server.published}).encode()
         elif self.path in self.server.assets:
             data = self.server.assets[self.path]
         else:
@@ -47,6 +48,59 @@ def check(condition, message):
     print(f"ok  {message}")
 
 
+def check_self_update_tls(base, url, server, run, target, old, source, sums):
+    # Route the normal GitHub URLs to the loopback mirror. Only the selected
+    # release transfer fails; the real curl must fetch the API responses.
+    client = base / "curl"
+    client.write_text(r'''#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+url="${args[-1]}"
+case "$url" in
+    https://api.github.com/repos/test/project/*)
+        if [[ "$url" == */contents/* && "$*" != *'Accept: application/vnd.github.raw+json'* ]]; then exit 2; fi
+        args[-1]="$MIRROR/api/${url#https://api.github.com/repos/test/project/}" ;;
+    https://github.com/test/project/*)
+        if [[ "${url##*/}" == "$FAIL_ASSET" ]]; then exit "${FAIL_CODE:-35}"; fi
+        args[-1]="$MIRROR/${url#https://github.com/test/project/}" ;;
+    *) exit 2 ;;
+esac
+exec "$REAL_CURL" "${args[@]}"
+''')
+    client.chmod(0o755)
+    github = {"PATH": f"{base}:{os.environ['PATH']}", "REAL_CURL": shutil.which("curl"), "MIRROR": url,
+              "GETWAD_REPO": "test/project", "GETWAD_API": "", "GETWAD_DOWNLOAD_BASE": ""}
+    contents = f"/api/contents/src/{MANAGER.name}?ref={server.tag}"
+    backup = target.with_name(target.name + ".0.0.1")
+    target.write_bytes(old)
+    backup.unlink(missing_ok=True)
+    server.assets[contents] = source
+    run("update-self", [API], "invalid GitHub SHA256 digest", FAIL_ASSET="SHA256SUMS", **github)
+    check(target.read_bytes() == old and not backup.exists(), "a missing API digest stops self-update")
+
+    server.published = [{"name": MANAGER.name, "digest": "sha256:" + hashlib.sha256(source).hexdigest()}]
+    run("update-self", [API], "Could not fetch", FAIL_ASSET="SHA256SUMS", FAIL_CODE="60", **github)
+    check(target.read_bytes() == old and not backup.exists(), "certificate errors stop self-update even with a valid API digest")
+    server.assets[contents] = source + b"\n# damaged\n"
+    run("update-self", [API, contents], "SHA256 mismatch", FAIL_ASSET="SHA256SUMS", **github)
+    check(target.read_bytes() == old and not backup.exists(), "tagged source must match the published manager digest")
+    server.assets[contents] = source
+    log = run("update-self", [API, contents], FAIL_ASSET="SHA256SUMS", **github)
+    check(log.count("curl exit 35") == 2 and target.read_bytes() == source and backup.read_bytes() == old,
+          "after three failed TLS handshakes the API supplies the digest and tagged manager")
+
+    target.write_bytes(old)
+    backup.unlink()
+    server.published = []
+    server.assets[contents] = source + b"\n# damaged\n"
+    run("update-self", [API, sums, contents], "SHA256 mismatch", FAIL_ASSET=MANAGER.name, **github)
+    check(target.read_bytes() == old and not backup.exists(), "a downloaded manifest rejects damaged API content")
+    server.assets[contents] = source
+    run("update-self", [API, sums, contents], FAIL_ASSET=MANAGER.name, **github)
+    check(target.read_bytes() == source and backup.read_bytes() == old,
+          "a TLS failure on the manager alone uses the downloaded manifest and tagged source")
+
+
 def main(binary):
     source = MANAGER.read_bytes()
     version = re.search(rb'^MANAGER_VERSION="([0-9.]+)"$', source, re.M)[1].decode()
@@ -61,6 +115,7 @@ def main(binary):
         server.requests = []
         server.api_status = 200
         server.tag = tag
+        server.published = []
         server.assets = {prefix + f.name: f.read_bytes() for f in release.iterdir() if f.suffix != ".gz"}
         original_sums = server.assets[sums]
         url = f"http://127.0.0.1:{server.server_port}"
@@ -72,13 +127,15 @@ def main(binary):
                "GETWAD_DOWNLOAD_BASE": url + "/releases/download", "LATEST_BASE": url + "/releases/latest/download",
                "ZSERV_DOWNLOADS_URL": url + "/upstream", "no_proxy": "127.0.0.1"}
 
-        def run(action, requests, failure=""):
+        def run(action, requests, failure="", **settings):
             server.requests.clear()
-            result = subprocess.run([MANAGER, action], cwd=base, env=env, capture_output=True, text=True, timeout=20)
+            result = subprocess.run([MANAGER, action], cwd=base, env={**env, **settings},
+                                    capture_output=True, text=True, timeout=20)
             if server.requests != requests or result.returncode != int(bool(failure)) or failure not in result.stderr:
                 raise AssertionError((action, result.returncode, result.stderr, server.requests, requests))
             if list(base.glob("zserv-release.*")) or list(base.rglob("*.new.*")):
                 raise AssertionError("release staging files left behind")
+            return result.stderr
 
         def offer(name, data):
             server.assets[prefix + name] = data
@@ -186,6 +243,7 @@ def main(binary):
             run("update", [API, sums, manager, prefix + "getwad", "/upstream"], "ZDaemon downloads page")
             check(target.read_bytes() == source and wad.read_bytes() == binary.read_bytes(),
                   "combined update resolves one tag and one manifest before the separate engine check")
+            check_self_update_tls(base, url, server, run, target, old, source, sums)
         finally:
             server.shutdown()
             thread.join()

@@ -119,6 +119,8 @@ The number after the name is that server's `-port`. Both `status` and `daemon st
 
 `update` selects one GitHub release for the manager and GetWAD. The manager compares installed files with that release's `SHA256SUMS` and verifies each download before replacing files. `update-self` refreshes the manager alone, including a changed script with the same version. Keep local settings in the environment. The previous script is saved as `zserv_manager.sh.<old>`; a version change restarts a running daemon and keeps its server sessions.
 
+If the GitHub release download repeatedly fails during the TLS handshake (`curl: (35)`), `update-self` uses the GitHub API to read the manager from the selected tag. It checks the script against `SHA256SUMS` or, if that download also failed during the handshake, the published asset's SHA-256 digest from the API.
+
 `update-zserv` stops running servers when the downloaded binary is a different version. The old binary stays as `bin/zserv.<old>`. `zdaemon.wad`, `bots.cfg` and `zserv.cfg` are replaced, and each previous file stays as `<name>.<new>.saved`. Enabled servers are started again.
 
 `update-getwad` checks the binary, version file and search list separately. It preserves a newer installed GetWAD and local edits to `getwad.ini`. The stock search list is tracked by `bin/.getwad.ini.sha256`. To restore the release defaults, move your `getwad.ini` aside and run `update-getwad`.

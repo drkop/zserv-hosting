@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Change this before tagging a release. The tag must be v<this number>.
-MANAGER_VERSION="1.1.33"
+MANAGER_VERSION="1.1.34"
 #
 # ZDaemon unified server manager and watchdog.
 # Keeps servers running, updates itself, updates zserv, and rotates logs.
@@ -2452,7 +2452,7 @@ release_manifest() {
         sums="$RELEASE_BUNDLE/SHA256SUMS"
         [[ -s "$sums" ]] || die "Missing $sums"
     elif [[ ! -f "$sums" ]]; then
-        release_download "$RELEASE_BASE/SHA256SUMS" "$sums" || die "Could not fetch $RELEASE_BASE/SHA256SUMS"
+        fetch_release_asset SHA256SUMS || die "Could not fetch $RELEASE_BASE/SHA256SUMS"
     fi
     RELEASE_HASH=()
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -2482,7 +2482,7 @@ stage_asset() {
         cp -- "$RELEASE_BUNDLE/$asset" "$file" || die "Missing release file: $asset"
     else
         info "⬇️  $asset ($RELEASE_TAG)"
-        release_download "$RELEASE_BASE/$asset" "$file" || die "Download failed: $RELEASE_BASE/$asset"
+        fetch_release_asset "$asset" || die "Download failed: $RELEASE_BASE/$asset"
     fi
     [[ -s "$file" && "$(release_hash "$file")" == "$expected" ]] || die "SHA256 mismatch: $asset ($RELEASE_TAG)"
 }
@@ -2548,6 +2548,47 @@ publish_getwad() {
 }
 # END release helpers
 
+# The published manager is an exact copy of the tagged source. If the release
+# CDN repeatedly closes the TLS handshake, the GitHub API can supply both the
+# published asset digest and the source without redirecting to that CDN.
+fetch_release_asset() {
+    local asset="$1" file="$RELEASE_STAGE/$1" rc
+    if (( ! USE_MANAGER_API )); then
+        release_download "$RELEASE_BASE/$asset" "$file" && return 0
+        rc=$?
+        if (( rc != 35 )) || [[ "$RELEASE_ACTION" != update-self ||
+            "$RELEASE_BASE" != "https://github.com/$GETWAD_REPO/releases/download/$RELEASE_TAG" ||
+            "$GETWAD_API" != "https://api.github.com/repos/$GETWAD_REPO/releases" ]]; then
+            return "$rc"
+        fi
+        info "TLS handshake failed for $asset; using the GitHub API for $MANAGER_NAME ($RELEASE_TAG)"
+        USE_MANAGER_API=1
+    fi
+
+    case "$asset" in
+        SHA256SUMS)
+            # Only a failed transfer reaches here. A received manifest always
+            # goes through release_manifest, including a malformed one.
+            python3 - "$RELEASE_STAGE/latest.json" "$RELEASE_TAG" "$MANAGER_NAME" >"$file" <<'PY'
+import json, re, sys
+
+path, tag, name = sys.argv[1:]
+with open(path) as stream:
+    release = json.load(stream)
+digests = [a.get("digest") for a in release.get("assets", []) if a.get("name") == name]
+if release.get("tag_name") != tag or len(digests) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", digests[0] or ""):
+    sys.exit(f"Missing or invalid GitHub SHA256 digest for {name} ({tag})")
+print(f"{digests[0][7:]}  {name}")
+PY
+            ;;
+        "$MANAGER_NAME")
+            release_download "${GETWAD_API%/releases}/contents/src/$MANAGER_NAME?ref=$RELEASE_TAG" "$file" \
+                -H 'Accept: application/vnd.github.raw+json' -H 'User-Agent: zserv-hosting'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 version_gt() {
     local winner
     winner="$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)"
@@ -2582,12 +2623,12 @@ latest_manager_tag() {
 }
 
 update_release() {
-    local action="$1" target current="" version update_manager=0 update_wad=0
-    local RELEASE_TAG RELEASE_BUNDLE="" RELEASE_BASE
+    local target current="" version update_manager=0 update_wad=0
+    local RELEASE_ACTION="$1" RELEASE_TAG RELEASE_BUNDLE="" RELEASE_BASE USE_MANAGER_API=0
     local -a required=()
     need_cmd sha256sum
     target="$(manager_path)"
-    if [[ "$action" != update-getwad ]]; then
+    if [[ "$RELEASE_ACTION" != update-getwad ]]; then
         [[ -f "$target" ]] || die "No installed script at $target. Run the installer first."
         current="$(manager_version_of "$target" || true)"
         [[ "$current" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "Invalid installed MANAGER_VERSION"
@@ -2599,7 +2640,7 @@ update_release() {
         update_manager=1
         required+=("$MANAGER_NAME")
     fi
-    if [[ "$action" != update-self ]]; then
+    if [[ "$RELEASE_ACTION" != update-self ]]; then
         update_wad=1
         required+=(getwad.version getwad getwad.ini)
     fi

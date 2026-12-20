@@ -84,6 +84,10 @@ checkout_root() {
 
 # RELEASE_HELPERS
 
+fetch_release_asset() {
+    release_download "$RELEASE_BASE/$1" "$RELEASE_STAGE/$1"
+}
+
 ensure_user_path() {
     local profile marker
     profile="${HOME}/.profile"
